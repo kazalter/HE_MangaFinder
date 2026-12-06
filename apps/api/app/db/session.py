@@ -50,12 +50,16 @@ def init_db() -> None:
     # Additive, idempotent migration: legacy source records remain untouched.
     from app.db.models import Work, WorkFingerprint
     from app.modules.agent_review.repairs import repair_historical_rationales
-    from app.modules.catalog.aggregation import backfill_work_groups, prune_invalid_suggestions
-    from app.modules.catalog.review_queue import refresh_review_queue
+    from app.modules.catalog.aggregation import (
+        AggregationService,
+        backfill_work_groups,
+        prune_invalid_suggestions,
+    )
     from app.modules.catalog.repairs import (
         remove_retired_provider_sources,
         repair_wnacg_upload_years,
     )
+    from app.modules.catalog.review_queue import refresh_review_queue
     from app.modules.jobs.repository import JobRepository
     from app.modules.social.events import seed_event_registry
     from app.modules.social.planned_releases import backfill_planned_releases
@@ -64,6 +68,7 @@ def init_db() -> None:
         remove_retired_provider_sources(session)
         repair_wnacg_upload_years(session)
         backfill_work_groups(session)
+        AggregationService(session).refresh_title_fingerprints()
         prune_invalid_suggestions(session)
         refresh_review_queue(session)
         if repair_historical_rationales(session):

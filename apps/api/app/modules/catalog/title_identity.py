@@ -50,6 +50,7 @@ _STATUS_NOISE_RE = re.compile(
     r"完[结結]|连载|連載|\bongoing\b|\bcompleted\b|\bincomplete\b",
     re.IGNORECASE,
 )
+_SCANLATION_CREDIT_RE = re.compile(r"(?:日[语語]社|翻[訳譯译][组組])$")
 _BRACKET_VERSION_RE = re.compile(
     r"中国翻訳|中国翻译|中文翻譯|中文汉化|英訳|英譯|"
     r"高画質|高画质|修正版|無修|无修|"
@@ -376,6 +377,35 @@ def _is_creator_content(content: str, author_compacts: set[str]) -> bool:
     return "(" in content or "（" in content
 
 
+def _event_brackets(value: str, spans: list[BracketSpan]) -> tuple[set[int], set[int]]:
+    events = {
+        span.start for span in spans if _EVENT_ONLY_RE.fullmatch(span.content.strip())
+    }
+    # A credited group in front of the original event label is an upload prefix.
+    credits = {
+        span.start
+        for span, following in zip(spans[:-1], spans[1:], strict=True)
+        if span.open_char in {"[", "【"}
+        and span.content.strip().endswith(("组", "組"))
+        and following.start in events
+        and not value[span.end : following.start].strip()
+    }
+    return events, credits
+
+
+def _is_catalog_prefix(
+    span: BracketSpan, author_compacts: set[str], credits: set[int]
+) -> bool:
+    return (
+        span.start in credits
+        or _is_creator_content(span.content, author_compacts)
+        or (
+            span.open_char in {"[", "【"}
+            and bool(_SCANLATION_CREDIT_RE.search(span.content.strip()))
+        )
+    )
+
+
 def normalize_title(title: str, author_name: str | Iterable[str] = "") -> str:
     """Strip event, creator, and upload noise while preserving core work identity."""
     value = unicodedata.normalize("NFKC", html.unescape(title)).casefold()
@@ -389,25 +419,24 @@ def normalize_title(title: str, author_name: str | Iterable[str] = "") -> str:
     author_list, author_compacts = _author_variants(author_name)
     spans = iter_top_level_brackets(value)
     if spans:
+        events, credits = _event_brackets(value, spans)
         parts: list[str] = []
         cursor = 0
-        leading_end = 1
+        is_leading = True
         for span in spans:
-            if span.start > cursor:
-                prefix_gap = value[cursor : span.start]
-                if prefix_gap.strip():
-                    leading_end = -1
-                parts.append(prefix_gap)
-            is_leading = leading_end >= 0 and span.start <= leading_end
-            is_version = _is_version_content(span.content)
-            is_creator = is_leading and _is_creator_content(span.content, author_compacts)
-            if is_version or is_creator:
+            gap = value[cursor : span.start]
+            if gap.strip():
+                is_leading = False
+            parts.append(gap)
+            if (
+                span.start in events
+                or _is_version_content(span.content)
+                or (is_leading and _is_catalog_prefix(span, author_compacts, credits))
+            ):
                 parts.append(" ")
-                if is_leading:
-                    leading_end = span.end + 1
             else:
                 parts.append(f" {span.content} ")
-                leading_end = -1
+                is_leading = False
             cursor = span.end
         if cursor < len(value):
             parts.append(value[cursor:])
@@ -451,23 +480,25 @@ def extract_title_semantics(raw_title: str) -> TitleSemantics:
         value = updated
 
     spans = iter_top_level_brackets(value)
-    leading_end = 1
+    events, credits = _event_brackets(value, spans)
+    is_leading = True
     body_parts: list[str] = []
     bracket_texts: list[str] = []
     cursor = 0
     for span in spans:
-        if span.start > cursor:
-            gap = value[cursor : span.start]
-            if gap.strip():
-                leading_end = -1
-            body_parts.append(gap)
-        is_leading = leading_end >= 0 and span.start <= leading_end
-        if is_leading and _is_creator_content(span.content, set()):
-            leading_end = span.end + 1
-        elif is_leading and _is_version_content(span.content):
-            leading_end = span.end + 1
-        else:
-            leading_end = -1
+        gap = value[cursor : span.start]
+        if gap.strip():
+            is_leading = False
+        body_parts.append(gap)
+        if not (
+            span.start in events
+            or (
+                is_leading and (
+                    _is_catalog_prefix(span, set(), credits) or _is_version_content(span.content)
+                )
+            )
+        ):
+            is_leading = False
             bracket_texts.append(span.content)
             body_parts.append(f" {span.content} ")
         cursor = span.end

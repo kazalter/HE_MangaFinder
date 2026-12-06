@@ -952,9 +952,9 @@ class AggregationService:
         fingerprint, _ = self._upsert_fingerprint_checked(work, author_name)
         return fingerprint
 
-    def _upsert_fingerprint_checked(
+    def _title_fingerprint_fields(
         self, work: Work, author_name: str | Iterable[str]
-    ) -> tuple[WorkFingerprint, bool]:
+    ) -> tuple[str, list[str]]:
         normalized = normalize_title(work.title, author_name) or work.title.casefold()
         primary_core = parse_title_identity(work.title, normalized).identity_core
         aliases: set[str] = set()
@@ -966,7 +966,49 @@ class AggregationService:
                 core_alias = parse_title_identity(raw_alias, norm_alias).identity_core
                 if core_alias and core_alias != primary_core and core_alias != normalized:
                     aliases.add(core_alias)
-        sorted_aliases = sorted(aliases)
+        return normalized, sorted(aliases)
+
+    def refresh_title_fingerprints(self) -> int:
+        """Refresh derived titles for existing versions without regrouping the catalog."""
+        works = self.session.scalars(
+            select(Work)
+            .join(WorkFingerprint, WorkFingerprint.work_id == Work.id)
+            .options(
+                selectinload(Work.fingerprint),
+                selectinload(Work.authors),
+                selectinload(Work.sources),
+            )
+        )
+        changed = []
+        for work in works:
+            fingerprint = work.fingerprint
+            if fingerprint is None:
+                continue
+            # Coauthored works can be refreshed by either author during a discovery run.
+            # Keep their existing author-specific identity until that run.
+            if len(work.authors) > 1:
+                continue
+            names = self._author_names_for_normalization(work.authors[0]) if work.authors else ()
+            normalized, aliases = self._title_fingerprint_fields(work, names)
+            if fingerprint.normalized_title == normalized and list(
+                fingerprint.title_aliases or []
+            ) == aliases:
+                continue
+            fingerprint.normalized_title = normalized
+            fingerprint.title_aliases = aliases
+            self._invalidate_fp_cache(work.id)
+            changed.append(work.id)
+        if changed:
+            self.session.flush()
+            bump_authors_for_works(
+                self.session, changed, reason="title_fingerprint_updated", full_reconcile=True
+            )
+        return len(changed)
+
+    def _upsert_fingerprint_checked(
+        self, work: Work, author_name: str | Iterable[str]
+    ) -> tuple[WorkFingerprint, bool]:
+        normalized, sorted_aliases = self._title_fingerprint_fields(work, author_name)
         labels = extract_variant_labels(work.title, work.language)
         page_counts = [
             source.raw_metadata.get("page_count")

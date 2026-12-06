@@ -44,6 +44,56 @@ def test_normalizes_upload_variants_but_keeps_sequel_identity() -> None:
     assert identity_number_signature("作品 2025 1080p") == ()
 
 
+def test_scanlation_credits_and_event_tags_do_not_supply_work_numbers() -> None:
+    for title in (
+        "[黎欧x新桥月白日语社]   (C97) [OrangeMaru (YD)] 夜空",
+        "[空気系☆漢化] [Decensored](Ｃ９６) [OrangeMaru (YD)] 夜空",
+        "[洨五組](COMIC1☆15) [OrangeMaru (YD)] 夜空",
+        "[OrangeMaru (YD)] 夜空 [空気系☆漢化] (C93)",
+    ):
+        normalized = normalize_title(title, "yd")
+        assert normalized == "夜空"
+        assert identity_number_signature(normalized) == ()
+
+    numbered = normalize_title(
+        "[第8日语社] (C97) [OrangeMaru (YD)] 夜空 第2巻 + OrangeMaru Special 04", "yd"
+    )
+    assert identity_number_signature(numbered) == (2, 4)
+    assert identity_number_signature(normalize_title("[Mignon] C96 Fanbox Set", "mignon")) == (96,)
+
+
+def test_refresh_title_fingerprint_preserves_existing_members_and_cover_evidence() -> None:
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    with Session(engine) as session:
+        author = Author(name="yd")
+        session.add(author)
+        session.flush()
+        work = CatalogRepository(session).upsert(
+            author.id,
+            "wnacg",
+            DiscoveredWork(
+                external_id="historical-title",
+                title="[黎欧x新桥月白日语社] (C97) [OrangeMaru (YD)] 夜空",
+                source_url="https://example.test/1",
+                raw_metadata={"page_count": 27},
+            ),
+        )
+        service = AggregationService(session)
+        group = service.assign_without_cover(work, author)
+        fingerprint = work.fingerprint
+        fingerprint.normalized_title = "黎欧x新桥月白日语社 c97 orangemaru yd 夜空"
+        fingerprint.cover_hash = "0102030405060708"
+        session.flush()
+
+        assert service.refresh_title_fingerprints() == 1
+        assert fingerprint.normalized_title == "夜空"
+        assert fingerprint.page_count == 27
+        assert fingerprint.cover_hash == "0102030405060708"
+        assert work.group_membership.group_id == group.id
+        assert service.refresh_title_fingerprints() == 0
+
+
 def test_common_franchise_suffix_does_not_create_merge_candidate() -> None:
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(engine)
