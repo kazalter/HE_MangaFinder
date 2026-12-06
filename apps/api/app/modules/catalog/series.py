@@ -1,4 +1,6 @@
+import html
 import re
+import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass
 
@@ -7,12 +9,23 @@ from sqlalchemy.orm import Session
 
 from app.db.models import Series, SeriesMember, WorkGroup, WorkRelation
 from app.modules.catalog.group_repository import WorkGroupRepository
-from app.modules.catalog.title_identity import normalize_identity_text
+from app.modules.catalog.title_identity import (
+    extract_title_semantics,
+    iter_top_level_brackets,
+    normalize_identity_text,
+    normalize_title,
+    parse_title_identity,
+)
 
 _NUMBERED_TITLE_PATTERNS = (
     re.compile(r"^(?P<base>.+?)\s*(?:vol(?:ume)?\.?|第)\s*(?P<number>\d{1,3})\s*巻?$", re.I),
     re.compile(r"^(?P<base>.+?)\s+(?P<number>\d{1,3})\s*巻$", re.I),
     re.compile(r"^(?P<base>.+?)\s*#\s*(?P<number>\d{1,3})$", re.I),
+)
+_NUMBERED_SUFFIX = re.compile(
+    r"\b(?:ch(?:apter)?|ep(?:isode)?|part|act|vol(?:ume)?)\.?\s*\d+|"
+    r"#\s*\d+|第\s*\d+\s*[巻話话回部]|\d+\s*[巻話话回]",
+    re.I,
 )
 RELATION_TYPES = {"prequel", "sequel", "side_story", "compilation"}
 
@@ -33,7 +46,7 @@ class SeriesCandidate:
     missing_volumes: tuple[int, ...]
 
 
-def parse_numbered_title(title: str) -> NumberedTitle | None:
+def _terminal_volume(title: str) -> NumberedTitle | None:
     for pattern in _NUMBERED_TITLE_PATTERNS:
         match = pattern.match(title.strip())
         if not match:
@@ -46,6 +59,53 @@ def parse_numbered_title(title: str) -> NumberedTitle | None:
     return None
 
 
+def _volume_before_context(
+    normalized_title: str, source_title: str
+) -> NumberedTitle | None:
+    source = unicodedata.normalize("NFKC", html.unescape(source_title)).strip()
+    end = len(source)
+    for span in reversed(iter_top_level_brackets(source)):
+        if source[span.end:end].strip():
+            break
+        end = span.start
+    if end == len(source) or _NUMBERED_SUFFIX.search(source[end:]):
+        return None
+
+    prefix = source[:end].rstrip()
+    volume = _terminal_volume(prefix)
+    if volume is None:
+        return None
+    semantics = extract_title_semantics(source)
+    if "sample" in semantics.edition_kind or semantics.part_markers:
+        return None
+
+    # Group titles flatten parentheses. Require the original edition to establish
+    # both the volume marker and the context that is trailing the same title.
+    identity = parse_title_identity(source, normalized_title)
+    core = normalize_title(prefix)
+    if identity.identity_core != core or not normalized_title.startswith(f"{core} "):
+        return None
+    base = normalize_title(volume.base)
+    if not base:
+        return None
+    return NumberedTitle(base, base, volume.number)
+
+
+def parse_numbered_title(title: str, *source_titles: str) -> NumberedTitle | None:
+    title = unicodedata.normalize("NFKC", html.unescape(title)).strip()
+    direct = _terminal_volume(title)
+    if direct is not None or not any(character.isdecimal() for character in title):
+        return direct
+
+    normalized = normalize_title(title)
+    matches = {
+        candidate
+        for source in (title, *source_titles)
+        if (candidate := _volume_before_context(normalized, source)) is not None
+    }
+    return next(iter(matches)) if len(matches) == 1 else None
+
+
 class SeriesService:
     def __init__(self, session: Session) -> None:
         self.session = session
@@ -55,7 +115,9 @@ class SeriesService:
             tuple[str, tuple[int, ...]], list[tuple[WorkGroup, NumberedTitle]]
         ] = defaultdict(list)
         for group in WorkGroupRepository(self.session).list_groups(author_id):
-            parsed = parse_numbered_title(group.title)
+            parsed = parse_numbered_title(
+                group.title, *(member.work.title for member in group.members)
+            )
             if not parsed:
                 continue
             author_ids = tuple(
@@ -71,10 +133,15 @@ class SeriesService:
                 continue
             buckets[(parsed.normalized_base, author_ids)].append((group, parsed))
 
+        assigned_group_ids = set(self.session.scalars(select(SeriesMember.group_id)))
         result: list[SeriesCandidate] = []
         for (normalized, author_ids), items in buckets.items():
             distinct_numbers = {parsed.number for _, parsed in items}
-            if len(items) < 2 or len(distinct_numbers) != len(items):
+            if (
+                len(items) < 2
+                or len(distinct_numbers) != len(items)
+                or any(group.id in assigned_group_ids for group, _ in items)
+            ):
                 continue
             ordered = sorted(items, key=lambda item: item[1].number)
             low, high = min(distinct_numbers), max(distinct_numbers)

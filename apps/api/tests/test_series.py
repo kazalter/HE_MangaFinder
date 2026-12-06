@@ -1,3 +1,4 @@
+import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
@@ -7,8 +8,10 @@ from app.modules.catalog.series import SeriesService, parse_numbered_title
 from app.modules.catalog.series_router import _series_read
 
 
-def _group(session: Session, author: Author, title: str) -> WorkGroup:
-    work = Work(title=title)
+def _group(
+    session: Session, author: Author, title: str, source_title: str | None = None
+) -> WorkGroup:
+    work = Work(title=source_title or title)
     group = WorkGroup(title=title)
     session.add_all([work, group])
     session.flush()
@@ -28,6 +31,57 @@ def test_numbered_title_parser_requires_explicit_volume_marker() -> None:
     assert parsed.base == "夜空"
     assert parsed.number == 3
     assert parse_numbered_title("夜空 3") is None
+
+
+@pytest.mark.parametrize("title", [
+    "OrangeMaru Vol. 14 (アズールレーン)",
+    "OrangeMaru ＃１４【アズールレーン】",
+    "OrangeMaru 第14巻（アズールレーン）",
+])
+def test_numbered_title_accepts_bracketed_context_after_volume(title: str) -> None:
+    parsed = parse_numbered_title(title)
+    assert parsed is not None
+    assert (parsed.normalized_base, parsed.number) == ("orangemaru", 14)
+
+
+@pytest.mark.parametrize(("title", "sources"), [
+    ("OrangeMaru vol 14 アズールレーン", ()),
+    ("OrangeMaru vol 14 アズールレーン", ("OrangeMaru vol.15 (アズールレーン)",)),
+    ("OrangeMaru 14 (アズールレーン)", ()),
+    ("OrangeMaru (Vol. 14)", ()),
+    ("OrangeMaru vol.14 (Chapter 2)", ()),
+    ("OrangeMaru vol.14 (サンプル版)", ()),
+    ("OrangeMaru vol.14 (アズールレーン) おまけ", ()),
+])
+def test_numbered_title_does_not_guess_unverified_suffix(
+    title: str, sources: tuple[str, ...]
+) -> None:
+    assert parse_numbered_title(title, *sources) is None
+
+
+def test_series_uses_original_topic_suffix_and_hides_established_series() -> None:
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    with Session(engine) as session:
+        author = Author(name="YD")
+        session.add(author)
+        session.flush()
+        first = _group(session, author, "orangemaru vol 13")
+        second = _group(
+            session, author, "orangemaru vol 14 アズールレーン",
+            "(C103) [OrangeMaru (YD)] OrangeMaru vol.14 (アズールレーン) [English]",
+        )
+        third = _group(session, author, "orangemaru vol 15")
+        service = SeriesService(session)
+        (candidate,) = service.candidates(author.id)
+        assert candidate.missing_volumes == ()
+        assert [(group_id, number) for group_id, _, number in candidate.groups] == [
+            (first.id, 13), (second.id, 14), (third.id, 15),
+        ]
+
+        members = [(group_id, number) for group_id, _, number in candidate.groups]
+        service.create("OrangeMaru", members, manual=True)
+        assert service.candidates(author.id) == []
 
 
 def test_series_candidates_are_author_scoped_and_report_gaps() -> None:
