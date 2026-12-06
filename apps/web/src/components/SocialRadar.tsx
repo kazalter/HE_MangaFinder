@@ -295,6 +295,16 @@ export const SocialRadar = memo(function SocialRadar({
                     {signal.evidence.length ? <ul>{signal.evidence.map((item) => <li key={item}>{item}</li>)}</ul> : <p>没有足够证据</p>}
                     {signal.counter_evidence.length > 0 && <><strong className="counter">反证 / 风险</strong><ul>{signal.counter_evidence.map((item) => <li key={item}>{item}</li>)}</ul></>}
                   </div>
+                  {signal.posts.length > 1 && (
+                    <details className="signal-evidence">
+                      <summary>相关原帖（{signal.posts.length - 1}）</summary>
+                      <ul>{signal.posts.slice(0, -1).map((item) => (
+                        <li key={item.id}><a href={item.url} target="_blank" rel="noreferrer">
+                          {item.text?.trim().slice(0, 100) || '查看原帖及图片'}
+                        </a></li>
+                      ))}</ul>
+                    </details>
+                  )}
                   <div className="signal-actions">
                     {post && <a href={post.url} target="_blank" rel="noreferrer" onClick={() => { void api.markSocialSignalRead(signal.id); verifyPost(post) }}>查看原帖 ↗</a>}
                     {signal.linked_group_id

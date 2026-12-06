@@ -30,9 +30,11 @@ class AgentReviewService:
     async def run_pending(self, maximum: int | None = None) -> dict[str, int]:
         reviewer = self.reviewer or build_reviewer(self.settings)
         limit = min(maximum or self.settings.agent_max_reviews_per_run, 100)
-        suggestions = self.groups.suggestions("pending")[:limit]
+        suggestions = self.groups.suggestions("pending")
         counts = {"reviewed": 0, "cached": 0, "blocked": 0, "failed": 0}
         for suggestion in suggestions:
+            if counts["reviewed"] + counts["failed"] >= limit:
+                break
             try:
                 result, outcome = await self.review_suggestion(suggestion.id, reviewer)
                 counts[outcome] += 1
@@ -47,6 +49,10 @@ class AgentReviewService:
                 logger.warning("Agent review failed for suggestion %s: %s", suggestion.id, exc)
                 counts["failed"] += 1
             self.session.commit()
+        from app.modules.catalog.review_queue import refresh_review_queue
+
+        refresh_review_queue(self.session)
+        self.session.commit()
         return counts
 
     async def review_suggestion(

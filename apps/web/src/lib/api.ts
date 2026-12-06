@@ -95,6 +95,10 @@ export const api = {
     }),
   }),
   mergeSuggestions: () => request<MergeSuggestion[]>('/work-groups/suggestions'),
+  batchAcceptSuggestions: (ids: number[]) => request<number[]>(
+    '/work-groups/suggestions/batch-accept',
+    { method: 'POST', body: JSON.stringify({ suggestion_ids: ids }) },
+  ),
   acceptSuggestion: (id: number) =>
     request<WorkGroupDetail>(`/work-groups/suggestions/${id}/accept`, { method: 'POST' }),
   rejectSuggestion: (id: number) =>

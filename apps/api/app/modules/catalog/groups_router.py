@@ -25,9 +25,11 @@ from app.modules.catalog.group_repository import WorkGroupRepository
 from app.modules.catalog.invalidation import bump_authors_for_groups
 from app.modules.catalog.operation_history import lock_catalog_write, record_operation
 from app.modules.catalog.pair_identity import candidate_key
+from app.modules.catalog.review_queue import MergeReviewQueue
 from app.modules.catalog.schemas import (
     EditionRead,
     GroupMergeCreate,
+    MergeBatchRequest,
     MergeSuggestionRead,
     MetadataSourceRead,
     MetadataUpdate,
@@ -224,6 +226,7 @@ def _suggestion(
     target: WorkGroup | None = None,
     latest_review: object | None = None,
     review_loaded: bool = False,
+    queue: MergeReviewQueue | None = None,
 ) -> MergeSuggestionRead:
     if source is None:
         source = repository.get(item.source_group_id)
@@ -250,6 +253,10 @@ def _suggestion(
         confidence=item.confidence,
         reasons=item.reasons or [],
         status=item.status,
+        batch_eligible=bool(
+            queue and item.status == "pending" and source and target
+            and queue.tier(item, source, target, latest_review) == "high"
+        ),
         agent_review=(
             review_read(latest_review, is_stale=review_is_stale) if latest_review else None
         ),
@@ -316,7 +323,7 @@ def list_work_groups(session: SessionDep, author_id: int | None = None) -> list[
 @router.get("/suggestions", response_model=list[MergeSuggestionRead])
 def list_suggestions(
     session: SessionDep,
-    status: str = Query(default="pending", pattern="^(pending|accepted|rejected)$"),
+    status: str = Query(default="pending", pattern="^(pending|deferred|accepted|rejected)$"),
 ) -> list[MergeSuggestionRead]:
     repository = WorkGroupRepository(session)
     items = repository.suggestions(status)
@@ -329,6 +336,7 @@ def list_suggestions(
     latest_reviews = AgentReviewRepository(session).latest_by_suggestion_ids(
         [item.id for item in items]
     )
+    queue = MergeReviewQueue(session) if status == "pending" else None
     return [
         _suggestion(
             item,
@@ -337,9 +345,44 @@ def list_suggestions(
             target=groups_by_id.get(item.target_group_id),
             latest_review=latest_reviews.get(item.id),
             review_loaded=True,
+            queue=queue,
         )
         for item in items
     ]
+
+
+@router.post("/suggestions/batch-accept", response_model=list[int])
+def batch_accept_suggestions(payload: MergeBatchRequest, session: SessionDep) -> list[int]:
+    lock_catalog_write(session)
+    ids = payload.suggestion_ids
+    items = list(session.scalars(select(MergeSuggestion).where(MergeSuggestion.id.in_(ids))))
+    groups = WorkGroupRepository(session).get_many(
+        {gid for row in items for gid in (row.source_group_id, row.target_group_id)}
+    )
+    if len(items) != len(ids) or len(groups) != 2 * len(items):
+        raise HTTPException(status_code=409, detail="候选已变更，或选中的候选包含同一部作品")
+    reviews = AgentReviewRepository(session).latest_by_suggestion_ids(ids)
+    queue = MergeReviewQueue(session)
+    pairs = [(item, groups[item.source_group_id], groups[item.target_group_id]) for item in items]
+    if any(
+        item.status != "pending" or queue.tier(item, source, target, reviews.get(item.id)) != "high"
+        for item, source, target in pairs
+    ):
+        raise HTTPException(status_code=409, detail="部分候选已变化，请刷新并重新核对证据")
+    merged_ids = [target.id for _, _, target in pairs]
+    try:
+        summary = f"批量合并 {len(pairs)} 对作品"
+        with record_operation(session, "merge", sorted(groups), summary) as journal:
+            service = AggregationService(session)
+            for _, source, target in pairs:
+                service.merge_groups(target, source)
+            if journal:
+                journal.operation.after_group_ids = merged_ids
+    except ValueError as exc:
+        session.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    session.commit()
+    return merged_ids
 
 
 @router.post("/suggestions/{suggestion_id}/accept", response_model=WorkGroupDetail)

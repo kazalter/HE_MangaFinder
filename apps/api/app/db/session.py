@@ -51,6 +51,7 @@ def init_db() -> None:
     from app.db.models import Work, WorkFingerprint
     from app.modules.agent_review.repairs import repair_historical_rationales
     from app.modules.catalog.aggregation import backfill_work_groups, prune_invalid_suggestions
+    from app.modules.catalog.review_queue import refresh_review_queue
     from app.modules.catalog.repairs import (
         remove_retired_provider_sources,
         repair_wnacg_upload_years,
@@ -64,6 +65,7 @@ def init_db() -> None:
         repair_wnacg_upload_years(session)
         backfill_work_groups(session)
         prune_invalid_suggestions(session)
+        refresh_review_queue(session)
         if repair_historical_rationales(session):
             session.commit()
         seed_event_registry(session)

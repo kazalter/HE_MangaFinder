@@ -437,9 +437,7 @@ class SocialSyncService:
             store_urls=stores,
         )
         key = cluster_key(account.author_id, key_assessment, post)
-        signal = self.repository.signal_for_post(post.id) or self.repository.signal_by_cluster(
-            account.author_id, key
-        )
+        signal = self.repository.signal_for_post(post.id)
         is_new = signal is None
         if signal is None:
             signal = ReleaseSignal(
@@ -473,7 +471,9 @@ class SocialSyncService:
                 dict.fromkeys(signal.counter_evidence + grounded_counter)
             )
         self.repository.attach_post(signal, post)
-        PlannedReleaseService(self.session).absorb_signal(signal)
+        PlannedReleaseService(self.session).route_signal(
+            signal, post, verdict.has_new_work if verdict else None
+        )
 
         if self.settings.social_agent_configured:
             self.session.add(

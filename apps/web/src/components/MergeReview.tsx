@@ -1,4 +1,4 @@
-import { memo } from 'react'
+import { memo, useState } from 'react'
 import type { AgentStatus, MergeSuggestion, WorkGroup } from '../types'
 import { CoverImage } from './CoverImage'
 
@@ -44,7 +44,7 @@ const CandidateWork = memo(function CandidateWork({ groupId, title, group, busy,
   )
 })
 
-export const MergeReview = memo(function MergeReview({ suggestions, agentStatus, busy, onRunAgent, onOpenGroup, onAccept, onReject }: {
+export const MergeReview = memo(function MergeReview({ suggestions, agentStatus, busy, onRunAgent, onOpenGroup, onAccept, onReject, onBatchAccept }: {
   suggestions: MergeSuggestion[]
   agentStatus: AgentStatus | null
   busy: boolean
@@ -52,7 +52,26 @@ export const MergeReview = memo(function MergeReview({ suggestions, agentStatus,
   onOpenGroup: (groupId: number) => void
   onAccept: (id: number) => void
   onReject: (id: number) => void
+  onBatchAccept?: (ids: number[]) => void
 }) {
+  const [selected, setSelected] = useState<number[]>([])
+  const ordered = [...suggestions].sort((a, b) => Number(!!b.batch_eligible) - Number(!!a.batch_eligible))
+  const high = ordered.filter((item) => item.batch_eligible)
+  const selectedIds = high.filter((item) => selected.includes(item.id)).map((item) => item.id)
+  const occupied = new Set(high.filter((item) => selectedIds.includes(item.id))
+    .flatMap((item) => [item.source_group_id, item.target_group_id]))
+  function selectIndependentPairs() {
+    const groups = new Set<number>()
+    const ids: number[] = []
+    for (const item of high) {
+      if (ids.length === 50) break
+      if (groups.has(item.source_group_id) || groups.has(item.target_group_id)) continue
+      ids.push(item.id)
+      groups.add(item.source_group_id)
+      groups.add(item.target_group_id)
+    }
+    setSelected(ids)
+  }
   return (
     <section className="merge-review-panel" aria-label="聚合候选审核">
       <div className="agent-review-toolbar">
@@ -62,9 +81,35 @@ export const MergeReview = memo(function MergeReview({ suggestions, agentStatus,
         </div>
         <button disabled={busy || !agentStatus?.configured || !suggestions.length} onClick={onRunAgent}>细查全部候选</button>
       </div>
+      {onBatchAccept && high.length > 0 && (
+        <div className="todo-bulk" aria-label="高把握聚合">
+          <strong>高把握候选 {high.length} 对</strong>
+          <button type="button" disabled={busy} onClick={selectIndependentPairs}>选中互不重叠的候选</button>
+          <button type="button" disabled={busy || !selectedIds.length} onClick={() => {
+            if (window.confirm(`合并选中的 ${selectedIds.length} 对作品？可在操作历史中撤销。`)) {
+              onBatchAccept(selectedIds)
+              setSelected([])
+            }
+          }}>批量确认 {selectedIds.length} 对</button>
+        </div>
+      )}
       <div className="suggestion-list">
-        {suggestions.map((item) => (
+        {ordered.map((item) => (
           <article key={item.id}>
+            {item.batch_eligible && onBatchAccept && (
+              <label className="candidate-reason">
+                <input
+                  type="checkbox"
+                  checked={selectedIds.includes(item.id)}
+                  disabled={busy || (!selectedIds.includes(item.id)
+                    && (selectedIds.length >= 50 || occupied.has(item.source_group_id) || occupied.has(item.target_group_id)))}
+                  onChange={(event) => setSelected(event.target.checked
+                    ? [...selectedIds, item.id]
+                    : selectedIds.filter((id) => id !== item.id))}
+                />
+                加入批量确认
+              </label>
+            )}
             <div className="candidate-pair">
               <CandidateWork groupId={item.source_group_id} title={item.source_title} group={item.source_group} busy={busy} onOpen={onOpenGroup} />
               <span className="candidate-vs">可能是<br />同一部</span>

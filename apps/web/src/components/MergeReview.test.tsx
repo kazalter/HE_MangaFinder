@@ -21,7 +21,7 @@ function group(id: number, title: string, provider: string): WorkGroup {
 }
 
 describe('MergeReview', () => {
-  afterEach(cleanup)
+  afterEach(() => { cleanup(); vi.restoreAllMocks() })
 
   it('shows both covers, opens work detail, and triggers accept/reject actions', () => {
     const source = group(11, '作品 A', 'wnacg')
@@ -73,6 +73,30 @@ describe('MergeReview', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '确认合并' }))
     expect(onAccept).toHaveBeenCalledWith(1)
+  })
+
+  it('selects only independent high-confidence pairs for one confirmation', () => {
+    const suggestions: MergeSuggestion[] = [[1, 2], [2, 3], [4, 5], [6, 7]].map(([source, target], index) => ({
+      id: index + 1, source_group_id: source, target_group_id: target,
+      source_title: `作品 ${source}`, target_title: `作品 ${target}`,
+      source_group: null, target_group: null, confidence: 0.8,
+      reasons: [], status: 'pending', batch_eligible: index !== 3, agent_review: null,
+      hard_conflicts: [], soft_conflicts: [], conflict_details: [],
+      core_title_similarity: 1, cover_hash_distance: 0, cover_match_mode: 'full',
+      cover_legacy_distance: null, source_identity_titles: [], target_identity_titles: [],
+      shared_context: [],
+    }))
+    const onBatchAccept = vi.fn()
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    render(<MergeReview suggestions={suggestions} agentStatus={null} busy={false}
+      onRunAgent={vi.fn()} onOpenGroup={vi.fn()} onAccept={vi.fn()} onReject={vi.fn()}
+      onBatchAccept={onBatchAccept} />)
+    fireEvent.click(screen.getByRole('button', { name: '选中互不重叠的候选' }))
+    const checkboxes = screen.getAllByRole('checkbox')
+    expect(checkboxes).toHaveLength(3)
+    expect(checkboxes[1]).toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: '批量确认 2 对' }))
+    expect(onBatchAccept).toHaveBeenCalledWith([1, 3])
   })
 
   it('shows empty state when no merge suggestions remain', () => {

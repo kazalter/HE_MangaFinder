@@ -155,7 +155,8 @@ export interface MergeSuggestion {
   target_group: WorkGroup | null
   confidence: number
   reasons: string[]
-  status: 'pending' | 'accepted' | 'rejected'
+  status: 'pending' | 'deferred' | 'accepted' | 'rejected'
+  batch_eligible?: boolean
   agent_review: AgentReview | null
   hard_conflicts: string[]
   soft_conflicts: string[]

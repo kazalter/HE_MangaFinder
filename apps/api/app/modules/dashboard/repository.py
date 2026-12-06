@@ -206,7 +206,7 @@ class DashboardRepository:
             .where(
                 PlannedRelease.release_date.is_not(None),
                 PlannedRelease.release_date >= now - timedelta(days=1),
-                PlannedRelease.status != "cancelled",
+                PlannedRelease.status.not_in(["archived", "cancelled"]),
             )
             .order_by(PlannedRelease.release_date, PlannedRelease.id)
             .limit(20)

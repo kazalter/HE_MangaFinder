@@ -97,3 +97,56 @@ async def test_catalog_discovery_suggests_exact_planned_release_match() -> None:
         dashboard = DashboardRepository(session).dashboard(30)
         assert dashboard.upcoming[0].id == planned.id
         assert dashboard.upcoming[0].linked_group_id is None
+
+
+def test_release_queue_tracks_one_work_and_preserves_supporting_posts() -> None:
+    from app.db.models import SocialAccount, SocialPost
+    from app.modules.social.planned_releases import backfill_planned_releases
+
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    with Session(engine) as session:
+        author = Author(name="作家")
+        session.add(author)
+        session.flush()
+        account = SocialAccount(author_id=author.id, platform="x", handle="artist")
+        session.add(account)
+        session.flush()
+        service = PlannedReleaseService(session)
+
+        def signal(post_id, title, body, kind, new_work=True):
+            post = SocialPost(
+                account_id=account.id, platform_post_id=post_id, text=body,
+                url=f"https://x.com/artist/status/{post_id}", content_hash=post_id,
+                posted_at=datetime.now(UTC),
+            )
+            session.add(post)
+            session.flush()
+            item = ReleaseSignal(
+                author_id=author.id, primary_post_id=post.id, cluster_key=post_id,
+                title=title, kind=kind,
+            )
+            session.add(item)
+            session.flush()
+            service.route_signal(item, post, new_work)
+            return item
+
+        preview = signal("1", "星降る夜2", "『星降る夜2』サンプルです", "release_preview")
+        assert preview.status == "archived" and preview.planned_release_id is None
+        announcement = signal("2", "星降る夜２", "新刊『星降る夜２』を頒布します", "new_release")
+        assert preview.status == "supporting"
+        update = signal("3", "星降る夜2", "『星降る夜2』の表紙です", "cover_reveal")
+        merchandise = signal("4", "星降る夜2 アクスタ", "新作アクリルスタンド", "new_release")
+        sequel = signal("5", "星降る夜3", "新刊『星降る夜3』を頒布します", "new_release")
+        guess = signal("6", "別の同人誌", "新刊『別の同人誌』を頒布します", "new_release", False)
+
+        assert announcement.status == "pending"
+        assert update.status == "supporting"
+        assert update.planned_release_id == announcement.planned_release_id
+        assert merchandise.status == guess.status == "archived"
+        assert merchandise.planned_release_id is None and guess.planned_release_id is None
+        assert sequel.planned_release_id != announcement.planned_release_id
+        backfill_planned_releases(session)
+        assert preview.status == "supporting"
+        assert preview.planned_release_id == announcement.planned_release_id
+        assert announcement.status == sequel.status == "pending"

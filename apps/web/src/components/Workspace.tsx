@@ -388,6 +388,7 @@ export const Workspace = memo(function Workspace({
                 onOpenGroup={onOpenWork}
                 onAccept={onAcceptMerge}
                 onReject={onRejectMerge}
+                onBatchAccept={(ids) => act(() => api.batchAcceptSuggestions(ids), `已合并 ${ids.length} 对作品`)}
               />
             </section>
           )}

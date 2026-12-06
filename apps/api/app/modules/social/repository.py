@@ -146,6 +146,8 @@ class SocialRepository:
             statement = statement.where(ReleaseSignal.author_id == author_id)
         if status:
             statement = statement.where(ReleaseSignal.status == status)
+        else:
+            statement = statement.where(ReleaseSignal.status.not_in(["archived", "supporting"]))
         return list(
             self.session.scalars(statement.order_by(ReleaseSignal.updated_at.desc()).limit(limit))
         )

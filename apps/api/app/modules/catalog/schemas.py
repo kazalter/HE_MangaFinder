@@ -130,6 +130,10 @@ class GroupMergeCreate(BaseModel):
     source_group_id: int
 
 
+class MergeBatchRequest(BaseModel):
+    suggestion_ids: list[int] = Field(min_length=1, max_length=50)
+
+
 class MergeSuggestionRead(BaseModel):
     id: int
     source_group_id: int
@@ -141,6 +145,7 @@ class MergeSuggestionRead(BaseModel):
     confidence: float
     reasons: list[str]
     status: str
+    batch_eligible: bool = False
     agent_review: AgentReviewRead | None = None
     hard_conflicts: list[str] = Field(default_factory=list)
     soft_conflicts: list[str] = Field(default_factory=list)

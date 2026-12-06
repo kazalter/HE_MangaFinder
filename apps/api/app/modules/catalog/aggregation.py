@@ -1455,7 +1455,7 @@ class AggregationService:
             chunk = group_id_list[offset : offset + 400]
             rows = self.session.scalars(
                 select(MergeSuggestion).where(
-                    MergeSuggestion.status == "pending",
+                    MergeSuggestion.status.in_(["pending", "deferred"]),
                     MergeSuggestion.source_group_id.in_(chunk),
                     MergeSuggestion.target_group_id.in_(group_id_list),
                 )
@@ -1473,6 +1473,7 @@ class AggregationService:
         }
         groups_by_id = WorkGroupRepository(self.session).get_many(needed_ids)
         removed = 0
+        remaining = []
         for suggestion in suggestions:
             source = groups_by_id.get(suggestion.source_group_id)
             target = groups_by_id.get(suggestion.target_group_id)
@@ -1481,7 +1482,12 @@ class AggregationService:
             if not self._suggestion_still_valid(suggestion, source, target):
                 self.session.delete(suggestion)
                 removed += 1
+            else:
+                remaining.append(suggestion)
+        from app.modules.catalog.review_queue import refresh_review_queue
+
         self.session.flush()
+        refresh_review_queue(self.session, remaining)
         return removed
 
     def apply_prefetched_covers(

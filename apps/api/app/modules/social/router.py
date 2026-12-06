@@ -12,6 +12,7 @@ from app.db.models import (
     AuthorDigest,
     PlannedRelease,
     ReleaseSignal,
+    ReleaseSignalPost,
     SocialAccount,
     SocialPost,
     SocialPostProcessing,
@@ -85,12 +86,27 @@ def _signal_read(session: Session, signal: ReleaseSignal) -> ReleaseSignalRead:
     repository = SocialRepository(session)
     author = repository.author(signal.author_id)
     posts = repository.signal_posts(signal.id)
+    planned = session.get(PlannedRelease, signal.planned_release_id) if signal.planned_release_id else None
+    if planned and planned.status != "archived":
+        related = list(session.scalars(
+            select(SocialPost)
+            .join(ReleaseSignalPost, ReleaseSignalPost.post_id == SocialPost.id)
+            .join(ReleaseSignal, ReleaseSignal.id == ReleaseSignalPost.signal_id)
+            .where(
+                ReleaseSignal.planned_release_id == planned.id,
+                ReleaseSignal.id != signal.id,
+                ReleaseSignal.status.not_in(["archived", "rejected"]),
+            )
+            .order_by(SocialPost.posted_at.desc(), SocialPost.id.desc())
+            .limit(20)
+        ))
+        posts = [*reversed(related), *posts]
     return ReleaseSignalRead(
         id=signal.id,
         author_id=signal.author_id,
         author_name=author.name if author else "已删除作者",
         kind=signal.kind,
-        title=signal.title,
+        title=planned.title if planned and planned.status != "archived" else signal.title,
         event_code=signal.event_code,
         booth=signal.booth,
         release_date=signal.release_date,
@@ -406,7 +422,7 @@ def list_planned_releases(
     needs_match: bool = False,
     limit: Annotated[int, Query(ge=1, le=300)] = 100,
 ) -> list[PlannedReleaseRead]:
-    statement = select(PlannedRelease)
+    statement = select(PlannedRelease).where(PlannedRelease.status != "archived")
     if author_id is not None:
         statement = statement.where(PlannedRelease.author_id == author_id)
     if needs_match:
