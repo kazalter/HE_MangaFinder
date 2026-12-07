@@ -65,9 +65,12 @@ class DashboardRepository:
             incomplete_works=self._count_where(
                 WorkGroup,
                 or_(
+                    WorkGroup.title.is_(None),
+                    func.trim(WorkGroup.title) == "",
                     WorkGroup.cover_url.is_(None),
-                    WorkGroup.year.is_(None),
+                    func.trim(WorkGroup.cover_url) == "",
                     WorkGroup.language.is_(None),
+                    func.trim(WorkGroup.language) == "",
                 ),
             ),
         )

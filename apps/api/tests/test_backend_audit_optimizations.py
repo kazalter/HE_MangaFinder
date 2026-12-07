@@ -449,3 +449,44 @@ async def test_worker_thread_stops_promptly_when_idle(monkeypatch: pytest.Monkey
     elapsed = time.monotonic() - started
     assert elapsed < 1.5
     assert not thread.thread.is_alive()
+
+
+def test_dashboard_incomplete_works_ignores_missing_year_and_flags_core_fields():
+    from app.db.models import WorkGroup
+    from app.modules.dashboard.repository import DashboardRepository
+
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    with Session(engine) as session:
+        session.add_all(
+            [
+                WorkGroup(
+                    title="Complete Without Year",
+                    cover_url="https://example.com/1.jpg",
+                    year=None,
+                    language="ja",
+                ),
+                WorkGroup(
+                    title="Missing Cover",
+                    cover_url=None,
+                    year=2024,
+                    language="ja",
+                ),
+                WorkGroup(
+                    title="Blank Language",
+                    cover_url="https://example.com/3.jpg",
+                    year=2024,
+                    language="   ",
+                ),
+                WorkGroup(
+                    title="   ",
+                    cover_url="https://example.com/4.jpg",
+                    year=2024,
+                    language="zh-Hans",
+                ),
+            ]
+        )
+        session.commit()
+        dashboard = DashboardRepository(session).dashboard(period_days=30)
+        assert dashboard.summary.works == 4
+        assert dashboard.summary.incomplete_works == 3

@@ -21,6 +21,9 @@ RUN python -c 'import pathlib, subprocess, sys, tomllib; deps = tomllib.loads(pa
 COPY apps/api ./apps/api
 RUN pip install --no-cache-dir --no-deps --no-build-isolation ./apps/api
 COPY --from=web /build/apps/web/dist ./apps/web/dist
-RUN mkdir -p /app/data
+RUN useradd --create-home --uid 1000 mangafinder \
+    && mkdir -p /app/data \
+    && chown -R mangafinder:mangafinder /app
+USER mangafinder
 EXPOSE 8000
 CMD ["uvicorn", "app.main:app", "--app-dir", "apps/api", "--host", "0.0.0.0", "--port", "8000"]

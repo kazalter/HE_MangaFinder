@@ -22,7 +22,11 @@ RUN pip install --no-cache-dir --no-deps --no-build-isolation ./apps/api
 
 COPY apps/web/dist ./apps/web/dist
 
-RUN mkdir -p /app/data
+RUN useradd --create-home --uid 1000 mangafinder \
+    && mkdir -p /app/data \
+    && chown -R mangafinder:mangafinder /app
+
+USER mangafinder
 
 EXPOSE 8000
 
