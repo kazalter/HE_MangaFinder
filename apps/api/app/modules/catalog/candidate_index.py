@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from app.core.observability import record_metric
 from app.db.models import Work, WorkFingerprint, WorkGroup
 from app.modules.catalog.cover_fingerprint import (
+    CoverComparison,
     PreparedCoverFingerprint,
     compare_prepared_fingerprints,
     prepare_cover_fingerprint,
@@ -104,6 +105,42 @@ class TitleCandidateHit:
     match_kind: str  # "primary_exact" | "alias_exact" | "folded_exact" | "fuzzy" | "folded_fuzzy"
     score: float
     matched_entry: PreparedWorkEntry
+
+
+@dataclass(frozen=True, slots=True)
+class CoverSuggestionHit:
+    group: WorkGroup
+    distance: int
+    one_sided_number: bool
+    review_ready: bool
+
+
+def cover_supports_review(
+    left: PreparedWorkEntry, right: PreparedWorkEntry, comparison: CoverComparison | None
+) -> bool:
+    if comparison is None or comparison.mode == "legacy":
+        return False
+    if left.page_count and right.page_count:
+        return (
+            min(left.page_count, right.page_count) >= 4
+            and page_counts_match(left.page_count, right.page_count)
+            and comparison.distance <= 8
+        )
+    return comparison.distance <= 3
+
+
+def _cover_supports_unnumbered_auto_match(
+    left: PreparedWorkEntry, right: PreparedWorkEntry, comparison: CoverComparison
+) -> bool:
+    left_pages, right_pages = left.page_count, right.page_count
+    return (
+        comparison.mode == "full"
+        and comparison.distance <= 3
+        and left_pages is not None
+        and right_pages is not None
+        and min(left_pages, right_pages) >= 4
+        and abs(left_pages - right_pages) <= 2
+    )
 
 
 def build_prepared_work_entry(
@@ -652,7 +689,7 @@ class AuthorCandidateIndex:
         suggest_distance: int = 13,
     ) -> tuple[
         tuple[WorkGroup, PreparedWorkEntry, int, str] | None,
-        tuple[WorkGroup, PreparedWorkEntry, int, str, bool] | None,
+        CoverSuggestionHit | None,
     ]:
         """Find best strong auto-merge cover candidate AND best suggestion candidate in one pass."""
         if entry.cover is None:
@@ -671,8 +708,10 @@ class AuthorCandidateIndex:
 
         auto_best: tuple[WorkGroup, PreparedWorkEntry, int, str] | None = None
         auto_dist: int | None = None
-        sug_best: tuple[WorkGroup, PreparedWorkEntry, int, str, bool] | None = None
-        sug_dist: int | None = None
+        sug_best: CoverSuggestionHit | None = None
+        sug_rank: tuple[int, int] | None = None
+        numbered = bool(entry.number_signature)
+        ambiguous_unnumbered = False
 
         for gid in sorted(candidate_gids):
             ok, one_sided = self._group_passes_gates(
@@ -701,15 +740,16 @@ class AuthorCandidateIndex:
                 if one_sided and extreme_page_mismatch(entry.page_count, rep.page_count):
                     continue
                 record_metric("candidate_comparisons")
-                need_sug = sug_dist if sug_dist is not None else max_allowed
+                need_sug = max_allowed
+                if sug_rank is not None and sug_rank[0] == 0:
+                    need_sug = min(need_sug, sug_rank[1])
                 rep_can_auto = (
                     can_auto_group
                     and years_match(entry.year, rep.year)
                     and page_counts_compatible(entry.page_count, rep.page_count)
                 )
                 if rep_can_auto:
-                    need_auto = auto_dist if auto_dist is not None else strong_distance
-                    cutoff = need_sug if need_sug >= need_auto else need_auto
+                    cutoff = max(need_sug, strong_distance if numbered else 3)
                 else:
                     cutoff = need_sug
                 if cutoff > max_allowed:
@@ -721,18 +761,32 @@ class AuthorCandidateIndex:
                     continue
                 dist = comparison.distance
                 mode = comparison.mode
-                if (
-                    rep_can_auto
-                    and dist <= strong_distance
-                    and (mode != "crop" or page_counts_match(entry.page_count, rep.page_count))
+                if rep_can_auto and mode != "legacy" and (
+                    (
+                        numbered
+                        and dist <= strong_distance
+                        and (mode != "crop" or page_counts_match(entry.page_count, rep.page_count))
+                    )
+                    or (
+                        not numbered
+                        and _cover_supports_unnumbered_auto_match(entry, rep, comparison)
+                    )
                 ):
+                    if auto_best is not None and auto_best[0].id != gid:
+                        ambiguous_unnumbered = True
                     if auto_dist is None or dist < auto_dist:
                         auto_dist = dist
                         auto_best = (group, rep, dist, mode)
-                if dist <= max_allowed and (sug_dist is None or dist < sug_dist):
-                    sug_dist = dist
-                    sug_best = (group, rep, dist, mode, one_sided)
+                review_ready = years_match(entry.year, rep.year) and cover_supports_review(
+                    entry, rep, comparison
+                )
+                rank = (0 if review_ready else 1, dist)
+                if sug_rank is None or rank < sug_rank:
+                    sug_rank = rank
+                    sug_best = CoverSuggestionHit(group, dist, one_sided, review_ready)
 
+        if not numbered and ambiguous_unnumbered:
+            auto_best = None
         return auto_best, sug_best
 
     def best_cover_candidate(

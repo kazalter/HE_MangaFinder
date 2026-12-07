@@ -57,6 +57,16 @@ _BRACKET_VERSION_RE = re.compile(
     r"^(?:中文|chinese|english|japanese|korean|raw|dl|complete|translated|漢化|汉化)$",
     re.IGNORECASE,
 )
+# Issue references in bracketed publication credits, separate from the story's own number.
+_PUBLICATION_ISSUE_RE = re.compile(
+    r"(?:"
+    r".+?(?:19|20)\d{2}\s*年\s*(?:0?[1-9]|1[0-2])\s*月\s*[号號]"
+    r"|(?:comic\s+|コミック\s*|magazine\s+).+?"
+    r"(?:19|20)\d{2}\s*[-./]\s*(?:0?[1-9]|1[0-2])"
+    r"|(?:comic\s+|コミック\s*)[\w-]+\s+(?:(?:no\.?|#)\s*)?\d{1,3}"
+    r")",
+    re.IGNORECASE,
+)
 _CHAPTER_RANGE_RE = re.compile(
     r"(?:全\s*\d+\s*[話话回]|\b\d+\s*[-~～]\s*\d+\s*[話话回])",
     re.IGNORECASE,
@@ -431,6 +441,7 @@ def normalize_title(title: str, author_name: str | Iterable[str] = "") -> str:
             if (
                 span.start in events
                 or _is_version_content(span.content)
+                or (not is_leading and _PUBLICATION_ISSUE_RE.fullmatch(span.content.strip()))
                 or (is_leading and _is_catalog_prefix(span, author_compacts, credits))
             ):
                 parts.append(" ")
@@ -492,6 +503,7 @@ def extract_title_semantics(raw_title: str) -> TitleSemantics:
         body_parts.append(gap)
         if not (
             span.start in events
+            or (not is_leading and _PUBLICATION_ISSUE_RE.fullmatch(span.content.strip()))
             or (
                 is_leading and (
                     _is_catalog_prefix(span, set(), credits) or _is_version_content(span.content)

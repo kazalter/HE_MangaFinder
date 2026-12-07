@@ -2,6 +2,7 @@ import io
 from datetime import UTC, datetime
 
 import httpx
+import pytest
 from PIL import Image, ImageDraw
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
@@ -1139,3 +1140,117 @@ def test_prune_invalid_suggestions_and_backfill_batching() -> None:
 
         assert prune_invalid_suggestions(session) == 1
         assert list(session.scalars(select(MergeSuggestion))) == []
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    ["(COMIC Northern Lights 2025-06)", "【月刊例誌 2025年6月号】", "(COMIC Aurora 42)"],
+)
+def test_bracketed_publication_issue_does_not_replace_story_number(annotation: str) -> None:
+    assert normalize_title(f"Quiet Harbor {annotation} 第2話 [汉化]") == "quiet harbor ch 2"
+    assert normalize_title("Quiet Harbor (Vol. 3)") == "quiet harbor vol 3"
+    assert normalize_title("COMIC Aurora 42") == "comic aurora 42"
+
+
+async def test_cover_can_route_unrelated_titles_to_review_and_recover_existing_pairs() -> None:
+    from app.modules.catalog.groups_router import list_suggestions
+
+    image = Image.new("RGB", (300, 420), "#f3ede4")
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((40, 50, 260, 350), fill="#224488")
+    draw.ellipse((90, 90, 210, 210), fill="#eeaa44")
+    fingerprint = fingerprint_image(image)
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    with Session(engine) as session:
+        author = Author(name="Test Author")
+        session.add(author)
+        session.flush()
+        catalog = CatalogRepository(session)
+        aggregation = AggregationService(session)
+        first, second, conflicting = [
+            catalog.upsert(
+                author.id,
+                provider,
+                DiscoveredWork(
+                    external_id=provider,
+                    title=title,
+                    source_url=f"https://example.test/{provider}",
+                    raw_metadata={"page_count": 28},
+                ),
+            )
+            for provider, title in [
+                ("wnacg", "夜の記録 #01 (COMIC Northern Lights 2025-06)"),
+                ("nhentai", "Quiet Harbor"),
+                ("local", "海边手记 #02"),
+            ]
+        ]
+        works = (first, second, conflicting)
+        groups = [aggregation.assign_without_cover(work, author) for work in works]
+        first.fingerprint.cover_fingerprint = fingerprint
+        second.fingerprint.cover_fingerprint = fingerprint
+        session.flush()
+
+        await aggregation.assign(second, author)
+        aggregation.prune_pending_suggestions(author.id)
+        pending = list_suggestions(session, status="pending")
+        assert len(pending) == 1
+        assert pending[0].batch_eligible is False
+        assert pending[0].cover_hash_distance == 0
+
+        session.delete(session.get(MergeSuggestion, pending[0].id))
+        session.flush()
+        aggregation.recover_cover_suggestions(author)
+        aggregation.recover_cover_suggestions(author)
+        pending = list_suggestions(session, status="pending")
+        assert len(pending) == 1
+        assert {pending[0].source_group_id, pending[0].target_group_id} == {
+            groups[0].id, groups[1].id,
+        }
+        assert [work.group_membership.group_id for work in (first, second, conflicting)] == [
+            group.id for group in groups
+        ]
+
+        rejected = session.get(MergeSuggestion, pending[0].id)
+        rejected.status = "rejected"
+        aggregation.recover_cover_suggestions(author)
+        assert list_suggestions(session, status="pending") == []
+
+
+@pytest.mark.parametrize("pages, merges", [(28, True), (None, False)])
+async def test_identical_unnumbered_cover_needs_pages_for_auto_merge(
+    pages: int | None, merges: bool
+) -> None:
+    image = Image.new("RGB", (300, 420), "#f3ede4")
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((40, 50, 260, 350), fill="#224488")
+    draw.ellipse((90, 90, 210, 210), fill="#eeaa44")
+    fingerprint = fingerprint_image(image)
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    with Session(engine) as session:
+        author = Author(name="Test Author")
+        session.add(author)
+        session.flush()
+        catalog = CatalogRepository(session)
+        aggregation = AggregationService(session)
+        groups = []
+        for provider, title in (
+            ("wnacg", "夜の記録 (COMIC Northern Lights 2025-06)"),
+            ("nhentai", "Quiet Harbor"),
+        ):
+            work = catalog.upsert(
+                author.id, provider, DiscoveredWork(
+                    external_id=provider,
+                    title=title,
+                    source_url=f"https://example.test/{provider}",
+                    raw_metadata={"page_count": pages},
+                ),
+            )
+            aggregation._upsert_fingerprint(work, author.name).cover_fingerprint = fingerprint
+            groups.append(await aggregation.assign(work, author))
+        aggregation.prune_pending_suggestions(author.id)
+
+        assert (groups[0].id == groups[1].id) is merges
+        expected = [] if merges else ["pending"]
+        assert list(session.scalars(select(MergeSuggestion.status))) == expected

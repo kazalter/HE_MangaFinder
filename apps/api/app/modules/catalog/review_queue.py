@@ -13,6 +13,7 @@ from app.modules.catalog.candidate_index import (
     PreparedWorkEntry,
     build_prepared_work_entry,
     compact_text,
+    cover_supports_review,
     page_counts_match,
     years_match,
 )
@@ -99,20 +100,24 @@ class MergeReviewQueue:
                     right_entry.primary_cores & left_entry.alias_cores
                 )
                 alias = any(len(compact_text(name)) >= 6 for name in aliases)
-                if not (exact or alias):
-                    continue
                 if (
                     left_entry.number_signature
                     and right_entry.number_signature
                     and left_entry.number_signature != right_entry.number_signature
                 ):
                     continue
-                if not page_counts_match(left_entry.page_count, right_entry.page_count):
-                    continue
                 cover = (
-                    compare_prepared_fingerprints(left_entry.cover, right_entry.cover)
+                    compare_prepared_fingerprints(
+                        left_entry.cover, right_entry.cover, max_distance=8
+                    )
                     if left_entry.cover and right_entry.cover else None
                 )
+                if cover_supports_review(left_entry, right_entry, cover):
+                    tier = "review"
+                if not (exact or alias) or not page_counts_match(
+                    left_entry.page_count, right_entry.page_count
+                ):
+                    continue
                 strong_cover = cover and cover.mode != "legacy" and cover.distance <= 3
                 if (
                     exact

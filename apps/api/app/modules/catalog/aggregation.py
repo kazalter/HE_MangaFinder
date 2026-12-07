@@ -27,6 +27,7 @@ from app.db.models import (
 )
 from app.modules.catalog.candidate_index import (
     AuthorCandidateIndex,
+    CoverSuggestionHit,
     PreparedWorkEntry,
     TitleCandidateHit,
     build_prepared_work_entry,
@@ -635,32 +636,20 @@ class AggregationService:
     def _record_cover_suggestion(
         self,
         source_group: WorkGroup,
-        sug_hit: tuple[WorkGroup, PreparedWorkEntry, int, str, bool] | None,
+        hit: CoverSuggestionHit | None,
         author_id: int | None,
     ) -> None:
-        if sug_hit is None:
+        if hit is None:
             return
-        sug_group, _, sug_dist, _, one_sided = sug_hit
-        if one_sided:
-            if sug_dist <= _STRONG_COVER_DISTANCE:
-                self._suggest(
-                    source_group,
-                    sug_group,
-                    0.80,
-                    [
-                        f"封面视觉距离 {sug_dist}",
-                        "一方缺少作品编号，疑似同一作品或合集/单篇",
-                    ],
-                    author_id=author_id,
-                )
+        reasons = [f"封面视觉距离 {hit.distance}"]
+        if hit.one_sided_number:
+            reasons.append("一方缺少作品编号，疑似同一作品或合集/单篇")
         else:
-            self._suggest(
-                source_group,
-                sug_group,
-                0.76,
-                [f"封面视觉距离 {sug_dist}", "同一作者，标题语言或写法不同"],
-                author_id=author_id,
-            )
+            reasons.append("同一作者，标题语言或写法不同")
+        self._suggest(
+            source_group, hit.group, 0.80 if hit.one_sided_number else 0.76, reasons,
+            author_id=author_id,
+        )
 
     async def _assign_ungrouped(
         self,
@@ -709,6 +698,10 @@ class AggregationService:
             return self._attach(work, cover_group, confidence, "cover_number_author")
 
         new_group = self._create_group(work, entry.fingerprint, "new")
+        if sug_cover is not None and sug_cover.review_ready:
+            self._record_cover_suggestion(new_group, sug_cover, author.id)
+            if best_hit is not None and best_hit.group.id == sug_cover.group.id:
+                return new_group
         if deferred_suggestion is not None:
             target_group, conf, reasons = deferred_suggestion
             self._suggest(new_group, target_group, conf, reasons, author_id=author.id)
@@ -723,7 +716,8 @@ class AggregationService:
             )
             return new_group
 
-        self._record_cover_suggestion(new_group, sug_cover, author.id)
+        if sug_cover is not None and not sug_cover.review_ready:
+            self._record_cover_suggestion(new_group, sug_cover, author.id)
         return new_group
 
     def _assign_ungrouped_sync(
@@ -1326,6 +1320,36 @@ class AggregationService:
         self._record_cover_suggestion(current_group, sug_cover, author.id)
         return current_group
 
+    def recover_cover_suggestions(self, author: Author) -> None:
+        """Recheck stored covers for one author without changing existing memberships."""
+        groups = self.begin_author_batch(author.id)
+        index = self._batch_indexes[author.id]
+        suggestions = self._batch_suggestions[author.id]
+        try:
+            work_ids = set(self.session.scalars(
+                select(AuthorWork.work_id).where(AuthorWork.author_id == author.id)
+            ))
+            for group in groups:
+                primary, members = index.group_anchors[group.id]
+                for entry in index.group_cover_reps[group.id]:
+                    if entry.work_id not in work_ids:
+                        continue
+                    _, hit = index.find_cover_candidates(
+                        entry,
+                        primary,
+                        members,
+                        excluding_group_id=group.id,
+                        strong_distance=_STRONG_COVER_DISTANCE,
+                        suggest_distance=_STRONG_COVER_DISTANCE,
+                    )
+                    if hit is not None and hit.review_ready:
+                        pair = (min(group.id, hit.group.id), max(group.id, hit.group.id))
+                        if pair not in suggestions:
+                            self._record_cover_suggestion(group, hit, author.id)
+            self.prune_pending_suggestions(author.id)
+        finally:
+            self.end_author_batch(author.id)
+
     def _create_group(
         self,
         work: Work,
@@ -1428,11 +1452,12 @@ class AggregationService:
                 target_group_id=target.id,
                 confidence=confidence,
                 reasons=reasons,
+                status="pending",
             )
             self.session.add(suggestion)
             if sug_map is not None:
                 sug_map[pair_key] = suggestion
-        else:
+        elif existing.status in {"pending", "deferred"}:
             existing.confidence = confidence
             existing.reasons = reasons
 
