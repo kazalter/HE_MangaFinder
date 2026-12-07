@@ -31,14 +31,21 @@ class SocialScheduler:
             # account sync surface the error cleanly rather than stalling silently.
             return True
 
+    def _has_due_accounts(self) -> bool:
+        with SessionLocal() as session:
+            return bool(SocialRepository(session).due_accounts(datetime.now(UTC)))
+
     async def run(self) -> None:
+        collector_healthy = True
         while True:
             try:
-                collector_ready = await self._collector_ready()
+                has_due = await asyncio.to_thread(self._has_due_accounts)
+                if has_due or not collector_healthy:
+                    collector_healthy = await self._collector_ready()
                 await asyncio.to_thread(
-                    self.enqueue_due, include_account_syncs=collector_ready
+                    self.enqueue_due, include_account_syncs=has_due and collector_healthy
                 )
-                await asyncio.sleep(60 if collector_ready else 10)
+                await asyncio.sleep(60 if collector_healthy else 10)
             except asyncio.CancelledError:
                 raise
             except Exception:

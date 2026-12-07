@@ -1,9 +1,9 @@
 import asyncio
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from app.core.config import Settings
-from app.db.session import SessionLocal
+from app.db.session import SessionLocal, run_periodic_maintenance
 from app.modules.catalog.discovery_repository import DiscoveryRepository
 from app.modules.jobs.repository import JobRepository
 from app.providers.registry import ProviderRegistry
@@ -14,15 +14,30 @@ logger = logging.getLogger(__name__)
 class CatalogScheduler:
     """Periodically enqueue stale author subscriptions without duplicating active jobs."""
 
+    _maintenance_interval = timedelta(hours=6)
+
     def __init__(self, settings: Settings, providers: ProviderRegistry) -> None:
         self.settings = settings
         self.providers = providers
+        self._last_maintenance_at: datetime | None = datetime.now(UTC)
+
+    def _run_maintenance_if_due(self, now: datetime) -> None:
+        if (
+            self._last_maintenance_at is not None
+            and now - self._last_maintenance_at < self._maintenance_interval
+        ):
+            return
+        with SessionLocal() as session:
+            run_periodic_maintenance(session, now)
+        self._last_maintenance_at = now
 
     async def run(self) -> None:
         while True:
             try:
+                now = datetime.now(UTC)
                 if self.settings.catalog_auto_discovery_enabled:
-                    await asyncio.to_thread(self.enqueue_due, datetime.now(UTC))
+                    await asyncio.to_thread(self.enqueue_due, now)
+                await asyncio.to_thread(self._run_maintenance_if_due, now)
                 await asyncio.sleep(60)
             except asyncio.CancelledError:
                 raise

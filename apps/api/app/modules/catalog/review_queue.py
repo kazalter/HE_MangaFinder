@@ -55,6 +55,10 @@ class MergeReviewQueue:
         left: WorkGroup,
         right: WorkGroup,
         review: AgentReview | None,
+        *,
+        ev_hash: str | None = None,
+        group_cache: dict[int, object] | None = None,
+        cover_cache: dict[int, object] | None = None,
     ) -> str:
         left_primary, left_members = group_anchor_info(left)
         right_primary, right_members = group_anchor_info(right)
@@ -63,13 +67,17 @@ class MergeReviewQueue:
         ):
             return "deferred"
         dissent = review and review.decision in {"different_work", "uncertain"}
-        if dissent and review.evidence_hash == evidence_hash(
-            build_candidate_evidence(item, left, right)
-        ):
-            if review.decision == "different_work":
-                return "deferred"
-        else:
-            dissent = False
+        if dissent:
+            digest = ev_hash or evidence_hash(
+                build_candidate_evidence(
+                    item, left, right, group_cache=group_cache, cover_cache=cover_cache  # type: ignore[arg-type]
+                )
+            )
+            if review.evidence_hash == digest:
+                if review.decision == "different_work":
+                    return "deferred"
+            else:
+                dissent = False
 
         left_entries = self._entries(left)
         right_entries = self._entries(right)
@@ -149,9 +157,22 @@ def refresh_review_queue(
     )
     reviews = AgentReviewRepository(session).latest_by_suggestion_ids([s.id for s in suggestions])
     queue = MergeReviewQueue(session)
+    group_cache: dict[int, object] = {}
+    cover_cache: dict[int, object] = {}
     for item in suggestions:
         left, right = groups.get(item.source_group_id), groups.get(item.target_group_id)
-        tier = queue.tier(item, left, right, reviews.get(item.id)) if left and right else "deferred"
+        tier = (
+            queue.tier(
+                item,
+                left,
+                right,
+                reviews.get(item.id),
+                group_cache=group_cache,
+                cover_cache=cover_cache,
+            )
+            if left and right
+            else "deferred"
+        )
         item.status = "deferred" if tier == "deferred" else "pending"
         counts[tier] += 1
     session.flush()

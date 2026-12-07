@@ -14,12 +14,12 @@ from app.db.models import (
     MergeSuggestion,
     Work,
     WorkFingerprint,
-    WorkGroup,
     WorkSource,
 )
 from app.modules.agent_review.candidates import build_candidate_evidence
 from app.modules.catalog.aggregation import CoverHasher
 from app.modules.catalog.cover_fingerprint import is_current_fingerprint
+from app.modules.catalog.group_repository import WorkGroupRepository
 from app.modules.catalog.invalidation import bump_authors_for_works
 from app.providers.registry import ProviderRegistry
 
@@ -567,12 +567,29 @@ class CoverFingerprintRefreshService:
                 select(MergeSuggestion).where(MergeSuggestion.status == "pending")
             )
         )
+        if not suggestions:
+            return 0
+        groups = WorkGroupRepository(self.session).get_many(
+            {
+                gid
+                for item in suggestions
+                for gid in (item.source_group_id, item.target_group_id)
+            }
+        )
+        group_cache: dict[int, object] = {}
+        cover_cache: dict[int, object] = {}
         for suggestion in suggestions:
-            left = self.session.get(WorkGroup, suggestion.source_group_id)
-            right = self.session.get(WorkGroup, suggestion.target_group_id)
+            left = groups.get(suggestion.source_group_id)
+            right = groups.get(suggestion.target_group_id)
             if not left or not right:
                 continue
-            evidence = build_candidate_evidence(suggestion, left, right)
+            evidence = build_candidate_evidence(
+                suggestion,
+                left,
+                right,
+                group_cache=group_cache,  # type: ignore[arg-type]
+                cover_cache=cover_cache,  # type: ignore[arg-type]
+            )
             reasons = [
                 reason
                 for reason in suggestion.reasons

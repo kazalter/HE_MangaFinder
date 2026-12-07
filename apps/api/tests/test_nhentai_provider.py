@@ -4,6 +4,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+
 from app.providers.errors import ProviderError
 from app.providers.nhentai import NhentaiProvider
 

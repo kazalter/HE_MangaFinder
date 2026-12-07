@@ -327,9 +327,13 @@ class JobWorker:
 class CoverWorkerThread:
     """Keep indexing and its synchronous database work off the API event loop."""
 
+    _needs_providers: bool = True
+
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.stop_event = threading.Event()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._async_stop: asyncio.Event | None = None
         self.thread = threading.Thread(target=self._run, name="cover-index", daemon=True)
 
     def start(self) -> None:
@@ -338,28 +342,54 @@ class CoverWorkerThread:
     def _make_worker(self, providers: ProviderRegistry) -> JobWorker:
         return JobWorker(self.settings, providers, covers_only=True)
 
+    async def _wait_idle(self, async_stop: asyncio.Event) -> None:
+        try:
+            await asyncio.wait_for(
+                async_stop.wait(), timeout=self.settings.poll_interval_seconds
+            )
+        except TimeoutError:
+            return
+
     def _run(self) -> None:
         async def serve() -> None:
-            providers = build_registry(self.settings)
+            self._loop = asyncio.get_running_loop()
+            async_stop = asyncio.Event()
+            self._async_stop = async_stop
+            if self.stop_event.is_set():
+                async_stop.set()
+            providers = (
+                build_registry(self.settings)
+                if self._needs_providers
+                else ProviderRegistry([])
+            )
             worker = self._make_worker(providers)
             try:
                 while not self.stop_event.is_set():
                     try:
                         processed = await worker.run_once()
                         if not processed:
-                            await asyncio.sleep(self.settings.poll_interval_seconds)
+                            await self._wait_idle(async_stop)
                     except Exception:
                         logger.exception(
                             "Background lane %s failed", threading.current_thread().name
                         )
-                        await asyncio.sleep(self.settings.poll_interval_seconds)
+                        await self._wait_idle(async_stop)
             finally:
+                self._async_stop = None
+                self._loop = None
                 await providers.close()
 
         asyncio.run(serve())
 
     async def stop(self) -> None:
         self.stop_event.set()
+        loop = self._loop
+        async_stop = self._async_stop
+        if loop is not None and async_stop is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(async_stop.set)
+            except RuntimeError:
+                pass
         await asyncio.to_thread(self.thread.join, 5)
         if self.thread.is_alive():
             logger.warning(
@@ -369,6 +399,8 @@ class CoverWorkerThread:
 
 class NotificationWorkerThread(CoverWorkerThread):
     """Deliver notifications independently of long-running discovery jobs."""
+
+    _needs_providers: bool = False
 
     def __init__(self, settings: Settings) -> None:
         super().__init__(settings)
@@ -380,6 +412,8 @@ class NotificationWorkerThread(CoverWorkerThread):
 
 class SocialProcessingWorkerThread(CoverWorkerThread):
     """Perform OCR and model work without blocking discovery or notification queues."""
+
+    _needs_providers: bool = False
 
     def __init__(self, settings: Settings) -> None:
         super().__init__(settings)

@@ -1,9 +1,10 @@
 import logging
+from contextlib import AsyncExitStack
 
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
-from app.db.models import AgentReview
+from app.db.models import AgentReview, WorkGroup
 from app.modules.agent_review.candidates import build_candidate_evidence, evidence_hash
 from app.modules.agent_review.client import AggregationReviewer, build_reviewer
 from app.modules.agent_review.errors import AgentReviewError
@@ -32,23 +33,42 @@ class AgentReviewService:
         limit = min(maximum or self.settings.agent_max_reviews_per_run, 100)
         suggestions = self.groups.suggestions("pending")
         counts = {"reviewed": 0, "cached": 0, "blocked": 0, "failed": 0}
-        for suggestion in suggestions:
-            if counts["reviewed"] + counts["failed"] >= limit:
-                break
-            try:
-                result, outcome = await self.review_suggestion(suggestion.id, reviewer)
-                counts[outcome] += 1
-                if result:
-                    logger.info(
-                        "Agent review %s: %s %.3f",
-                        result.id,
-                        result.decision,
-                        result.confidence or 0,
+        groups_by_id = (
+            self.groups.get_many(
+                {
+                    gid
+                    for item in suggestions
+                    for gid in (item.source_group_id, item.target_group_id)
+                }
+            )
+            if suggestions
+            else {}
+        )
+        async with AsyncExitStack() as stack:
+            if hasattr(reviewer, "__aenter__") and hasattr(reviewer, "__aexit__"):
+                await stack.enter_async_context(reviewer)  # type: ignore[arg-type]
+            for suggestion in suggestions:
+                if counts["reviewed"] + counts["failed"] >= limit:
+                    break
+                try:
+                    result, outcome = await self.review_suggestion(
+                        suggestion.id,
+                        reviewer,
+                        left=groups_by_id.get(suggestion.source_group_id),
+                        right=groups_by_id.get(suggestion.target_group_id),
                     )
-            except AgentReviewError as exc:
-                logger.warning("Agent review failed for suggestion %s: %s", suggestion.id, exc)
-                counts["failed"] += 1
-            self.session.commit()
+                    counts[outcome] += 1
+                    if result:
+                        logger.info(
+                            "Agent review %s: %s %.3f",
+                            result.id,
+                            result.decision,
+                            result.confidence or 0,
+                        )
+                except AgentReviewError as exc:
+                    logger.warning("Agent review failed for suggestion %s: %s", suggestion.id, exc)
+                    counts["failed"] += 1
+                self.session.commit()
         from app.modules.catalog.review_queue import refresh_review_queue
 
         refresh_review_queue(self.session)
@@ -56,13 +76,20 @@ class AgentReviewService:
         return counts
 
     async def review_suggestion(
-        self, suggestion_id: int, reviewer: AggregationReviewer | None = None
+        self,
+        suggestion_id: int,
+        reviewer: AggregationReviewer | None = None,
+        *,
+        left: WorkGroup | None = None,
+        right: WorkGroup | None = None,
     ) -> tuple[AgentReview | None, str]:
         suggestion = self.groups.suggestion(suggestion_id)
         if suggestion is None or suggestion.status != "pending":
             return None, "blocked"
-        left = self.groups.get(suggestion.source_group_id)
-        right = self.groups.get(suggestion.target_group_id)
+        if left is None:
+            left = self.groups.get(suggestion.source_group_id)
+        if right is None:
+            right = self.groups.get(suggestion.target_group_id)
         if left is None or right is None:
             return None, "blocked"
         evidence = build_candidate_evidence(suggestion, left, right)

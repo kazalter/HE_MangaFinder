@@ -2,7 +2,7 @@ from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import func, or_, select
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.db.models import (
@@ -16,8 +16,10 @@ from app.db.models import (
     Work,
     WorkGroup,
     WorkGroupMember,
+    WorkSource,
 )
 from app.modules.catalog.discovery_repository import DiscoveryRepository
+from app.modules.catalog.group_repository import WorkGroupRepository
 from app.modules.dashboard.schemas import (
     CatalogEventRead,
     DashboardRead,
@@ -26,7 +28,7 @@ from app.modules.dashboard.schemas import (
     TrendPoint,
     UpcomingRelease,
 )
-from app.modules.media.urls import group_cover_url
+from app.modules.media.urls import _PROXIED_PROVIDERS
 from app.providers.errors import classify_provider_error
 
 
@@ -38,10 +40,14 @@ class DashboardRepository:
         now = datetime.now(UTC)
         since = now - timedelta(days=period_days)
         event_rows = list(
-            self.session.scalars(select(CatalogEvent).where(CatalogEvent.created_at >= since))
+            self.session.execute(
+                select(CatalogEvent.created_at, CatalogEvent.event_type).where(
+                    CatalogEvent.created_at >= since
+                )
+            ).all()
         )
-        new_works = sum(item.event_type == "work_discovered" for item in event_rows)
-        new_editions = sum(item.event_type == "edition_discovered" for item in event_rows)
+        new_works = sum(event_type == "work_discovered" for _, event_type in event_rows)
+        new_editions = sum(event_type == "edition_discovered" for _, event_type in event_rows)
         summary = DashboardSummary(
             authors=self._count(Author),
             works=self._count(WorkGroup),
@@ -82,10 +88,9 @@ class DashboardRepository:
         offset: int = 0,
     ) -> list[CatalogEventRead]:
         statement = (
-            select(CatalogEvent, Author, WorkGroup)
+            select(CatalogEvent, Author.name, WorkGroup.cover_url)
             .join(Author, Author.id == CatalogEvent.author_id)
             .outerjoin(WorkGroup, WorkGroup.id == CatalogEvent.group_id)
-            .options(selectinload(WorkGroup.members).selectinload(WorkGroupMember.work))
             .order_by(CatalogEvent.created_at.desc(), CatalogEvent.id.desc())
             .limit(limit)
             .offset(offset)
@@ -94,20 +99,63 @@ class DashboardRepository:
             statement = statement.where(CatalogEvent.state == state)
         if author_id is not None:
             statement = statement.where(CatalogEvent.author_id == author_id)
+        rows = list(self.session.execute(statement).all())
+        if not rows:
+            return []
+
+        group_ids = sorted(
+            {
+                event.group_id
+                for event, _, group_cover in rows
+                if event.group_id is not None and group_cover
+            }
+        )
+        works_by_group: dict[int, list[tuple[int, str | None]]] = defaultdict(list)
+        proxied_work_ids: set[int] = set()
+        if group_ids:
+            for start in range(0, len(group_ids), 500):
+                batch = group_ids[start : start + 500]
+                for gid, wid, work_cover in self.session.execute(
+                    select(WorkGroupMember.group_id, Work.id, Work.cover_url)
+                    .join(Work, Work.id == WorkGroupMember.work_id)
+                    .where(WorkGroupMember.group_id.in_(batch))
+                    .order_by(WorkGroupMember.group_id, WorkGroupMember.work_id)
+                ):
+                    works_by_group[gid].append((wid, work_cover))
+                for wid in self.session.scalars(
+                    select(WorkSource.work_id)
+                    .join(WorkGroupMember, WorkGroupMember.work_id == WorkSource.work_id)
+                    .where(
+                        WorkGroupMember.group_id.in_(batch),
+                        WorkSource.provider.in_(_PROXIED_PROVIDERS),
+                    )
+                    .distinct()
+                ):
+                    proxied_work_ids.add(wid)
+
         result: list[CatalogEventRead] = []
-        for event, author, group in self.session.execute(statement):
+        for event, author_name, group_cover in rows:
+            cover_url = (
+                WorkGroupRepository._resolve_group_cover(
+                    group_cover,
+                    works_by_group.get(event.group_id, []),
+                    proxied_work_ids,
+                )
+                if event.group_id is not None and group_cover
+                else None
+            )
             result.append(
                 CatalogEventRead(
                     id=event.id,
                     author_id=event.author_id,
-                    author_name=author.name,
+                    author_name=author_name,
                     group_id=event.group_id,
                     work_id=event.work_id,
                     provider=event.provider,
                     external_id=event.external_id,
                     event_type=event.event_type,
                     title=event.title,
-                    cover_url=group_cover_url(group) if group else None,
+                    cover_url=cover_url,
                     state=event.state,
                     created_at=event.created_at,
                     read_at=event.read_at,
@@ -229,17 +277,19 @@ class DashboardRepository:
         ]
 
     @staticmethod
-    def _trend(events: list[CatalogEvent], now: datetime, period_days: int) -> list[TrendPoint]:
+    def _trend(
+        events: list[tuple[datetime, str]], now: datetime, period_days: int
+    ) -> list[TrendPoint]:
         dates = [
             (now - timedelta(days=offset)).date().isoformat()
             for offset in reversed(range(period_days))
         ]
         values = {date: {"works": 0, "editions": 0} for date in dates}
-        for event in events:
-            key = event.created_at.date().isoformat()
+        for created_at, event_type in events:
+            key = created_at.date().isoformat()
             if key not in values:
                 continue
-            field = "works" if event.event_type == "work_discovered" else "editions"
+            field = "works" if event_type == "work_discovered" else "editions"
             values[key][field] += 1
         return [TrendPoint(date=date, **values[date]) for date in dates]
 

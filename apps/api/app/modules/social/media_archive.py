@@ -3,7 +3,7 @@ import logging
 import os
 import tempfile
 import threading
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
@@ -37,6 +37,7 @@ MAX_SOURCE_BYTES = 32 * 1024 * 1024
 MAX_AVATAR_BYTES = 8 * 1024 * 1024
 _DEFAULT_MAX_PIXELS = 40_000_000
 _SPOOL_MEMORY_BYTES = 1024 * 1024
+_ACCESS_TOUCH_INTERVAL = timedelta(hours=1)
 
 
 def _http_client(settings: Settings) -> httpx.AsyncClient:
@@ -281,7 +282,8 @@ class SocialMediaArchive:
         self.settings = settings
         self.client = client
         self.archive_dir = settings.social_media_dir / "archive"
-        self.archive_dir.mkdir(parents=True, exist_ok=True)
+        if not self.archive_dir.is_dir():
+            self.archive_dir.mkdir(parents=True, exist_ok=True)
 
     def asset(self, post_id: int, media_index: int) -> SocialMediaAsset | None:
         return self.session.scalar(
@@ -300,17 +302,52 @@ class SocialMediaArchive:
             return None
         return path
 
+    def cached_file(
+        self, post_id: int, media_index: int, source_url: str
+    ) -> tuple[SocialMediaAsset, Path, bool] | None:
+        """Return `(asset, local_path, touched)` on cache hit, throttling LRU writes."""
+        with self.session.no_autoflush:
+            asset = self.asset(post_id, media_index)
+        if asset is None or asset.status != "archived" or asset.source_url != source_url:
+            return None
+        local = self.local_file(asset)
+        if local is None:
+            return None
+        now = datetime.now(UTC)
+        touched = False
+        if (
+            asset.last_accessed_at is None
+            or (now - asset.last_accessed_at.replace(tzinfo=UTC)) >= _ACCESS_TOUCH_INTERVAL
+        ):
+            asset.last_accessed_at = now
+            touched = True
+        return asset, local, touched
+
     async def archive_post(self, post: SocialPost) -> dict[int, Path]:
         if self.settings.social_media_cache_max_bytes <= 0:
             return {}
+        image_items = [
+            (index, str(item["url"]))
+            for index, item in enumerate(post.media)
+            if item.get("type") == "image" and item.get("url")
+        ]
+        if not image_items:
+            return {}
         paths: dict[int, Path] = {}
-        for index, item in enumerate(post.media):
-            if item.get("type") != "image" or not item.get("url"):
-                continue
-            asset = await self.archive(post.id, index, str(item["url"]))
-            path = self.local_file(asset)
-            if path:
-                paths[index] = path
+        shared_client = None if self.client is not None else _http_client(self.settings)
+        previous_client = self.client
+        if shared_client is not None:
+            self.client = shared_client
+        try:
+            for index, url in image_items:
+                asset = await self.archive(post.id, index, url)
+                path = self.local_file(asset)
+                if path:
+                    paths[index] = path
+        finally:
+            self.client = previous_client
+            if shared_client is not None:
+                await shared_client.aclose()
         self.enforce_quota()
         return paths
 

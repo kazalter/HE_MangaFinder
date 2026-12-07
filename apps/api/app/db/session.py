@@ -27,6 +27,8 @@ def configure_sqlite_engine(target_engine: Engine) -> None:
             if mode not in {"wal", "memory"}:
                 cursor.execute("PRAGMA journal_mode=WAL")
             cursor.execute("PRAGMA synchronous=NORMAL")
+            cursor.execute("PRAGMA temp_store=MEMORY")
+            cursor.execute("PRAGMA cache_size=-8000")
         finally:
             cursor.close()
 
@@ -95,16 +97,24 @@ def init_db() -> None:
         ) is not None:
             JobRepository(session).enqueue_cover_fingerprint_refresh()
             session.commit()
-        _prune_stale_rows(session, now)
-        session.commit()
-        if settings.database_url.startswith("sqlite"):
-            session.execute(text("PRAGMA optimize"))
+        run_periodic_maintenance(session, now)
+
+
+def run_periodic_maintenance(session: Session, now: datetime | None = None) -> None:
+    """Prune derivable stale rows and refresh SQLite query planner statistics."""
+    ts = now or datetime.now(UTC)
+    _prune_stale_rows(session, ts)
+    session.commit()
+    bind = session.get_bind()
+    if bind is not None and bind.dialect.name == "sqlite":
+        session.execute(text("PRAGMA optimize"))
 
 
 def _prune_stale_rows(session: Session, now: datetime) -> None:
     """Trim derivable historical bloat while keeping recent history and active references."""
-    from app.db.models import AgentReview, Job, JobStatus, PairConstraint
+    from app.db.models import AdminSession, AgentReview, Job, JobStatus, PairConstraint
 
+    session.execute(delete(AdminSession).where(AdminSession.expires_at <= now))
     referenced_reviews = select(PairConstraint.review_id).where(
         PairConstraint.review_id.is_not(None)
     )
@@ -171,14 +181,18 @@ def _apply_additive_migrations() -> None:
                 "ALTER TABLE work_groups ADD COLUMN first_source_at DATETIME"
             )
     with engine.begin() as connection:
-        connection.exec_driver_sql(
-            "UPDATE work_groups SET first_source_at = ("
-            "SELECT MIN(work_sources.source_updated_at) "
-            "FROM work_group_members "
-            "JOIN work_sources ON work_sources.work_id = work_group_members.work_id "
-            "WHERE work_group_members.group_id = work_groups.id"
-            ") WHERE first_source_at IS NULL"
-        )
+        has_null_first_source = connection.exec_driver_sql(
+            "SELECT 1 FROM work_groups WHERE first_source_at IS NULL LIMIT 1"
+        ).fetchone()
+        if has_null_first_source is not None:
+            connection.exec_driver_sql(
+                "UPDATE work_groups SET first_source_at = ("
+                "SELECT MIN(work_sources.source_updated_at) "
+                "FROM work_group_members "
+                "JOIN work_sources ON work_sources.work_id = work_group_members.work_id "
+                "WHERE work_group_members.group_id = work_groups.id"
+                ") WHERE first_source_at IS NULL"
+            )
 
     job_columns = {item["name"] for item in inspect(engine).get_columns("jobs")}
     if "next_attempt_at" not in job_columns:
@@ -270,6 +284,18 @@ def _apply_additive_migrations() -> None:
         connection.exec_driver_sql(
             "CREATE INDEX IF NOT EXISTS ix_agent_reviews_suggestion_created "
             "ON agent_reviews (suggestion_id, created_at DESC, id DESC)"
+        )
+        connection.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS ix_jobs_created_at "
+            "ON jobs (created_at DESC)"
+        )
+        connection.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS ix_release_signals_updated_at "
+            "ON release_signals (updated_at DESC)"
+        )
+        connection.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS ix_provider_scan_runs_provider_status_finished "
+            "ON provider_scan_runs (provider, status, finished_at DESC, id DESC)"
         )
 
 

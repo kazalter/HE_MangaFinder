@@ -1,4 +1,6 @@
 import asyncio
+import hmac
+import logging
 import os
 import re
 import threading
@@ -613,8 +615,28 @@ async def _run_graphql(
         raise
 
 
+class _HealthAccessLogFilter(logging.Filter):
+    """Drop routine 200 OK /health probes from uvicorn access logs."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and len(args) >= 5:
+            method, path, status_code = args[1], args[2], args[4]
+            if method == "GET" and path == "/health" and int(status_code) == 200:
+                return False
+        message = record.getMessage()
+        return '"GET /health ' not in message or '" 200' not in message
+
+
+def _install_access_log_filter() -> None:
+    access_logger = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, _HealthAccessLogFilter) for f in access_logger.filters):
+        access_logger.addFilter(_HealthAccessLogFilter())
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    _install_access_log_filter()
     collector._closing = False
     _ensure_graphql_runtime()
     try:
@@ -628,7 +650,8 @@ app = FastAPI(title="MangaFinder Social Collector", lifespan=lifespan)
 
 
 def authorize(authorization: Annotated[str | None, Header()] = None) -> None:
-    if TOKEN and authorization != f"Bearer {TOKEN}":
+    expected = f"Bearer {TOKEN}"
+    if TOKEN and not hmac.compare_digest(authorization or "", expected):
         raise HTTPException(status_code=401, detail="采集器令牌无效")
 
 

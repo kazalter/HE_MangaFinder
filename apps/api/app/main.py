@@ -1,16 +1,17 @@
 import asyncio
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.core.config import get_settings
-from app.db.session import SessionLocal, init_db
+from app.db.session import SessionLocal, engine, init_db
 from app.modules.agent_review.router import router as agent_reviews_router
 from app.modules.assistant.router import router as assistant_router
 from app.modules.authors.router import router as authors_router
@@ -47,8 +48,28 @@ from app.providers.registry import build_registry
 settings = get_settings()
 
 
+class _HealthAccessLogFilter(logging.Filter):
+    """Drop routine 200 OK /api/health probes from uvicorn access logs."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and len(args) >= 5:
+            method, path, status_code = args[1], args[2], args[4]
+            if method == "GET" and path == "/api/health" and int(status_code) == 200:
+                return False
+        message = record.getMessage()
+        return '"GET /api/health ' not in message or '" 200' not in message
+
+
+def _install_access_log_filter() -> None:
+    access_logger = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, _HealthAccessLogFilter) for f in access_logger.filters):
+        access_logger.addFilter(_HealthAccessLogFilter())
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    _install_access_log_filter()
     init_db()
     with SessionLocal() as session:
         apply_runtime_overrides(session, settings)
@@ -91,17 +112,21 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         task.cancel()
     if tasks:
         await asyncio.gather(*tasks, return_exceptions=True)
-    if general_worker:
-        await general_worker.stop()
-    if download_worker:
-        await download_worker.stop()
-    if cover_worker:
-        await cover_worker.stop()
-    if notification_worker:
-        await notification_worker.stop()
-    if social_processing_worker:
-        await social_processing_worker.stop()
+    workers = [
+        worker
+        for worker in (
+            general_worker,
+            download_worker,
+            cover_worker,
+            notification_worker,
+            social_processing_worker,
+        )
+        if worker is not None
+    ]
+    if workers:
+        await asyncio.gather(*(worker.stop() for worker in workers), return_exceptions=True)
     await providers.close()
+    engine.dispose()
 
 
 app = FastAPI(
@@ -150,4 +175,6 @@ if settings.static_dir.exists():
 
     @app.get("/{path:path}", include_in_schema=False)
     def spa(path: str) -> FileResponse:
+        if path == "api" or path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="Not Found")
         return FileResponse(settings.static_dir / "index.html")

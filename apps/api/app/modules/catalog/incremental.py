@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import delete, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from app.core.config import Settings
 from app.core.observability import record_metric, set_metric_attr
@@ -108,6 +108,7 @@ async def prefetch_covers_for_page(
     existing = list(
         session.scalars(
             select(Work)
+            .options(selectinload(Work.fingerprint), selectinload(Work.sources))
             .join(AuthorWork, AuthorWork.work_id == Work.id)
             .where(AuthorWork.author_id == author_id)
         ).unique()
@@ -123,23 +124,34 @@ async def prefetch_covers_for_page(
             for source in work.sources:
                 requests.add((work.cover_url, source.provider, source.external_id))
     known = {
-        source.external_id: work
+        source.external_id: (work, source)
         for work in existing
         for source in work.sources
         if source.provider == provider_name
     }
     for work in works:
-        if not work.cover_url:
+        existing_pair = known.get(work.external_id)
+        existing_work = existing_pair[0] if existing_pair else None
+        existing_source = existing_pair[1] if existing_pair else None
+        preserve_detail_cover = (
+            existing_work is not None
+            and existing_source is not None
+            and not work.is_detail_complete
+            and not work.detail_fetched
+            and existing_source.detail_fetched_at is not None
+            and existing_work.cover_url is not None
+        )
+        effective_cover_url = existing_work.cover_url if preserve_detail_cover else work.cover_url
+        if not effective_cover_url:
             continue
-        existing_work = known.get(work.external_id)
         current = (
             existing_work.fingerprint.cover_fingerprint
             if existing_work and existing_work.fingerprint
             else None
         )
-        if is_current_fingerprint(current) and current.get("source_url") == work.cover_url:
+        if is_current_fingerprint(current) and current.get("source_url") == effective_cover_url:
             continue
-        requests.add((work.cover_url, provider_name, work.external_id))
+        requests.add((effective_cover_url, provider_name, work.external_id))
 
     if not requests:
         return {}

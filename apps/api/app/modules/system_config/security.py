@@ -1,10 +1,13 @@
+import asyncio
 import base64
 import hashlib
 import hmac
 import os
 import secrets
+from collections.abc import Callable
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import Cookie, Depends, Header, HTTPException, Request, Response
 from sqlalchemy import delete, select
@@ -55,9 +58,11 @@ def account_initialized(session: Session) -> bool:
 
 def create_login_session(session: Session, response: Response, account: AdminAccount) -> None:
     settings = get_settings()
+    now = datetime.now(UTC)
     raw_token = secrets.token_urlsafe(32)
     csrf = secrets.token_urlsafe(24)
-    expires = datetime.now(UTC) + timedelta(hours=max(1, settings.admin_session_hours))
+    expires = now + timedelta(hours=max(1, settings.admin_session_hours))
+    session.execute(delete(AdminSession).where(AdminSession.expires_at <= now))
     session.add(
         AdminSession(
             account_id=account.id,
@@ -127,15 +132,39 @@ _PUBLIC_POSTS = frozenset({
 })
 
 
-def protect_api_writes(request: Request, session: SessionDep) -> None:
+def _verify_write_request(
+    session_factory: Callable[[], Any],
+    session_token: str | None,
+    csrf_cookie: str | None,
+    csrf_header: str | None,
+) -> None:
+    raw = session_factory()
+    if hasattr(raw, "__next__"):
+        try:
+            session = next(raw)
+            account = optional_admin(session, session_token)
+            require_csrf(require_admin(account), csrf_cookie, csrf_header)
+        finally:
+            with suppress(StopIteration):
+                next(raw)
+            if hasattr(raw, "close"):
+                raw.close()
+    else:
+        account = optional_admin(raw, session_token)
+        require_csrf(require_admin(account), csrf_cookie, csrf_header)
+
+
+async def protect_api_writes(request: Request) -> None:
     """Require an administrator session and CSRF token for state-changing API calls."""
     if request.method in {"GET", "HEAD", "OPTIONS"}:
         return
     if request.method == "POST" and request.url.path in _PUBLIC_POSTS:
         return
-    account = optional_admin(session, request.cookies.get(SESSION_COOKIE))
-    require_csrf(
-        require_admin(account),
+    session_factory = request.app.dependency_overrides.get(get_session, get_session)
+    await asyncio.to_thread(
+        _verify_write_request,
+        session_factory,
+        request.cookies.get(SESSION_COOKIE),
         request.cookies.get(CSRF_COOKIE),
         request.headers.get("X-CSRF-Token"),
     )

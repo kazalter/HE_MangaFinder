@@ -1,10 +1,13 @@
 from dataclasses import dataclass
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session
 
-from app.db.models import Work, WorkFingerprint, WorkGroupMember
-from app.modules.catalog.cover_fingerprint import compare_fingerprints
+from app.db.models import Work, WorkFingerprint, WorkGroup, WorkGroupMember
+from app.modules.catalog.cover_fingerprint import (
+    compare_prepared_fingerprints,
+    prepare_cover_fingerprint,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,52 +32,75 @@ class LocalImageSearch:
     def search(
         self, query_fingerprint: dict[str, object], *, limit: int = 20
     ) -> list[ImageSearchMatch]:
-        fingerprints = self.session.scalars(
-            select(WorkFingerprint).options(
-                selectinload(WorkFingerprint.work)
-                .selectinload(Work.group_membership)
-                .selectinload(WorkGroupMember.group)
-            )
+        prepared_query = prepare_cover_fingerprint(query_fingerprint)
+        rows = self.session.execute(
+            select(
+                WorkFingerprint.work_id,
+                WorkFingerprint.cover_fingerprint,
+                WorkFingerprint.cover_hash,
+                WorkGroupMember.group_id,
+            ).join(WorkGroupMember, WorkGroupMember.work_id == WorkFingerprint.work_id)
         )
-        best_by_group: dict[int, ImageSearchMatch] = {}
-        for fingerprint in fingerprints:
-            membership = fingerprint.work.group_membership
-            if not membership:
-                continue
-            comparison = compare_fingerprints(
-                query_fingerprint,
-                fingerprint.cover_fingerprint,
-                right_legacy=fingerprint.cover_hash,
+        best_hits: dict[int, tuple[int, int, str]] = {}
+        for work_id, cover_fp, cover_hash, group_id in rows:
+            prepared_candidate = prepare_cover_fingerprint(cover_fp, legacy=cover_hash)
+            comparison = compare_prepared_fingerprints(
+                prepared_query,
+                prepared_candidate,
+                max_distance=20,
             )
             if not comparison or comparison.distance > 20:
                 continue
+            gid = int(group_id)
+            current = best_hits.get(gid)
+            if current is None or comparison.distance < current[0]:
+                best_hits[gid] = (comparison.distance, int(work_id), comparison.mode)
+
+        if not best_hits:
+            return []
+
+        matched_work_ids = [work_id for _, work_id, _ in best_hits.values()]
+        matched_group_ids = list(best_hits)
+        work_meta = {
+            int(wid): (title, cover_url)
+            for wid, title, cover_url in self.session.execute(
+                select(Work.id, Work.title, Work.cover_url).where(Work.id.in_(matched_work_ids))
+            )
+        }
+        group_titles = {
+            int(gid): title
+            for gid, title in self.session.execute(
+                select(WorkGroup.id, WorkGroup.title).where(WorkGroup.id.in_(matched_group_ids))
+            )
+        }
+
+        matches: list[ImageSearchMatch] = []
+        for gid, (distance, work_id, mode) in best_hits.items():
+            edition_title, cover_url = work_meta.get(work_id, ("", None))
             confidence = (
                 "exact"
-                if comparison.distance <= 4
+                if distance <= 4
                 else "strong"
-                if comparison.distance <= 8
+                if distance <= 8
                 else "possible"
             )
             evidence = (
                 "本地封面指纹匹配",
-                f"裁切感知模式：{comparison.mode}",
-                f"视觉距离：{comparison.distance}/64",
+                f"裁切感知模式：{mode}",
+                f"视觉距离：{distance}/64",
                 "组合 dHash、pHash 与颜色分布",
             )
-            match = ImageSearchMatch(
-                group_id=membership.group_id,
-                group_title=membership.group.title,
-                work_id=fingerprint.work_id,
-                edition_title=fingerprint.work.title,
-                cover_url=fingerprint.work.cover_url,
-                distance=comparison.distance,
-                mode=comparison.mode,
-                confidence=confidence,
-                evidence=evidence,
+            matches.append(
+                ImageSearchMatch(
+                    group_id=gid,
+                    group_title=group_titles.get(gid, ""),
+                    work_id=work_id,
+                    edition_title=edition_title,
+                    cover_url=cover_url,
+                    distance=distance,
+                    mode=mode,
+                    confidence=confidence,
+                    evidence=evidence,
+                )
             )
-            current = best_by_group.get(match.group_id)
-            if current is None or match.distance < current.distance:
-                best_by_group[match.group_id] = match
-        return sorted(
-            best_by_group.values(), key=lambda item: (item.distance, item.group_title)
-        )[:limit]
+        return sorted(matches, key=lambda item: (item.distance, item.group_title))[:limit]

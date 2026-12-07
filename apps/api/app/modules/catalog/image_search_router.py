@@ -1,3 +1,4 @@
+import asyncio
 from io import BytesIO
 from typing import Annotated
 
@@ -43,12 +44,15 @@ async def search_local_covers(
     data = await request.body()
     if not data or len(data) > _MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail="图片为空或超过 10 MB")
-    try:
-        with Image.open(BytesIO(data)) as source:
+    def _decode_and_fingerprint(raw: bytes) -> dict[str, object]:
+        with Image.open(BytesIO(raw)) as source:
             if source.width * source.height > _MAX_IMAGE_PIXELS:
                 raise HTTPException(status_code=413, detail="图片像素尺寸过大")
             source.load()
-            query = fingerprint_image(source)
+            return fingerprint_image(source)
+
+    try:
+        query = await asyncio.to_thread(_decode_and_fingerprint, data)
     except HTTPException:
         raise
     except (UnidentifiedImageError, OSError, ValueError) as exc:

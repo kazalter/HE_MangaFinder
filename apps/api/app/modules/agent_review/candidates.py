@@ -13,6 +13,7 @@ from app.modules.agent_review.schemas import (
 from app.modules.catalog.aggregation import identity_number_signature
 from app.modules.catalog.cover_fingerprint import (
     CoverComparison,
+    PreparedCoverFingerprint,
     compare_prepared_fingerprints,
     prepare_cover_fingerprint,
 )
@@ -46,12 +47,27 @@ def evidence_hash(evidence: CandidateEvidence) -> str:
 
 
 def build_candidate_evidence(
-    suggestion: MergeSuggestion, left: WorkGroup, right: WorkGroup
+    suggestion: MergeSuggestion,
+    left: WorkGroup,
+    right: WorkGroup,
+    *,
+    group_cache: dict[int, GroupEvidence] | None = None,
+    cover_cache: dict[int, list[PreparedCoverFingerprint]] | None = None,
 ) -> CandidateEvidence:
-    left_evidence = _group_evidence(left)
-    right_evidence = _group_evidence(right)
+    if group_cache is not None:
+        left_evidence = group_cache.get(left.id)
+        if left_evidence is None:
+            left_evidence = _group_evidence(left)
+            group_cache[left.id] = left_evidence
+        right_evidence = group_cache.get(right.id)
+        if right_evidence is None:
+            right_evidence = _group_evidence(right)
+            group_cache[right.id] = right_evidence
+    else:
+        left_evidence = _group_evidence(left)
+        right_evidence = _group_evidence(right)
     core_score = _title_similarity(left_evidence, right_evidence)
-    cover_comparisons = _cover_comparisons(left, right)
+    cover_comparisons = _cover_comparisons(left, right, cover_cache=cover_cache)
     cover_distances = sorted({item.distance for item in cover_comparisons})
     best_cover = min(cover_comparisons, key=lambda item: item.distance, default=None)
     cover_distance = best_cover.distance if best_cover else None
@@ -206,10 +222,14 @@ def _title_similarity(left: GroupEvidence, right: GroupEvidence) -> float:
     return best_identity_similarity(_core_names(left), _core_names(right))
 
 
-def _cover_comparisons(left: WorkGroup, right: WorkGroup) -> list[CoverComparison]:
-    left_prepared = [
+def _prepared_group_covers(
+    group: WorkGroup, cover_cache: dict[int, list[PreparedCoverFingerprint]] | None = None
+) -> list[PreparedCoverFingerprint]:
+    if cover_cache is not None and group.id in cover_cache:
+        return cover_cache[group.id]
+    prepared_list = [
         prepared
-        for member in left.members
+        for member in group.members
         if member.work.fingerprint
         and not (
             prepared := prepare_cover_fingerprint(
@@ -218,17 +238,19 @@ def _cover_comparisons(left: WorkGroup, right: WorkGroup) -> list[CoverCompariso
             )
         ).is_low_entropy
     ]
-    right_prepared = [
-        prepared
-        for member in right.members
-        if member.work.fingerprint
-        and not (
-            prepared := prepare_cover_fingerprint(
-                member.work.fingerprint.cover_fingerprint,
-                legacy=member.work.fingerprint.cover_hash,
-            )
-        ).is_low_entropy
-    ]
+    if cover_cache is not None:
+        cover_cache[group.id] = prepared_list
+    return prepared_list
+
+
+def _cover_comparisons(
+    left: WorkGroup,
+    right: WorkGroup,
+    *,
+    cover_cache: dict[int, list[PreparedCoverFingerprint]] | None = None,
+) -> list[CoverComparison]:
+    left_prepared = _prepared_group_covers(left, cover_cache)
+    right_prepared = _prepared_group_covers(right, cover_cache)
     if not left_prepared or not right_prepared:
         return []
     comparisons: list[CoverComparison] = []

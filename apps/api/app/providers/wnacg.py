@@ -1,6 +1,7 @@
 import asyncio
 import html
 import re
+import time
 import unicodedata
 import zipfile
 from collections.abc import Awaitable, Callable
@@ -87,6 +88,7 @@ class WnacgProvider:
             raise ValueError("WNACG 至少需要一个候选域名")
         self._base_urls = [url.rstrip("/") for url in base_urls]
         self._active_base_url: str | None = None
+        self._mirror_cooldowns: dict[str, float] = {}
         self._max_search_pages = max(1, min(max_search_pages, 20))
         self._owns_client = client is None
         self._sleep = sleep
@@ -100,7 +102,7 @@ class WnacgProvider:
         self._client = client or httpx.AsyncClient(
             headers=headers,
             follow_redirects=True,
-            timeout=httpx.Timeout(25.0),
+            timeout=httpx.Timeout(connect=8.0, read=25.0, write=15.0, pool=10.0),
             limits=httpx.Limits(max_connections=4),
         )
 
@@ -335,18 +337,24 @@ class WnacgProvider:
             await self._sleep(1.5 * attempt)
         raise ProviderError(f"WNACG 第 {index} 页下载失败")
 
-    async def _request_site(
-        self, path: str, params: dict[str, str] | None = None
-    ) -> tuple[httpx.Response, str]:
-        candidates = (
+    _mirror_cooldown_seconds = 300.0
+
+    def _ordered_base_urls(self) -> list[str]:
+        now = time.monotonic()
+        ordered = (
             [self._active_base_url]
             if self._active_base_url
             else []
         ) + [url for url in self._base_urls if url != self._active_base_url]
+        healthy = [url for url in ordered if self._mirror_cooldowns.get(url, 0.0) <= now]
+        cooling = [url for url in ordered if self._mirror_cooldowns.get(url, 0.0) > now]
+        return healthy + cooling
+
+    async def _request_site(
+        self, path: str, params: dict[str, str] | None = None
+    ) -> tuple[httpx.Response, str]:
         errors: list[str] = []
-        for base_url in candidates:
-            if base_url is None:
-                continue
+        for base_url in self._ordered_base_urls():
             try:
                 response = await self._client.get(
                     f"{base_url}{path}", params=params, headers={"Referer": f"{base_url}/"}
@@ -356,11 +364,20 @@ class WnacgProvider:
                     record_metric("rate_limited_429")
                 response.raise_for_status()
                 if self._is_challenge(response.text):
+                    self._mirror_cooldowns[base_url] = (
+                        time.monotonic() + self._mirror_cooldown_seconds
+                    )
+                    if self._active_base_url == base_url:
+                        self._active_base_url = None
                     errors.append(f"{base_url}: Cloudflare/重定向挑战")
                     continue
+                self._mirror_cooldowns.pop(base_url, None)
                 self._active_base_url = base_url
                 return response, base_url
             except httpx.HTTPError as exc:
+                self._mirror_cooldowns[base_url] = time.monotonic() + self._mirror_cooldown_seconds
+                if self._active_base_url == base_url:
+                    self._active_base_url = None
                 host = urlsplit(base_url).hostname or "未知域名"
                 errors.append(f"{host}: {describe_http_error(exc)}")
         raise ProviderError("WNACG 所有候选域名均不可用；" + "; ".join(errors))

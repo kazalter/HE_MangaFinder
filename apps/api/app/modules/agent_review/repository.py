@@ -85,6 +85,7 @@ class AgentReviewRepository:
     ) -> AgentReview | None:
         return self.session.scalar(
             select(AgentReview)
+            .options(defer(AgentReview.input_snapshot), defer(AgentReview.raw_output))
             .where(
                 AgentReview.candidate_key == candidate_key,
                 AgentReview.evidence_hash == evidence_hash,
@@ -158,9 +159,14 @@ class AgentReviewRepository:
         return constraint
 
     def is_constrained(self, candidate_key: str) -> bool:
-        return self.session.scalar(
-            select(PairConstraint.id).where(
-                PairConstraint.candidate_key == candidate_key,
-                PairConstraint.decision == "different_work",
+        return (
+            self.session.scalar(
+                select(PairConstraint.id)
+                .where(
+                    PairConstraint.candidate_key == candidate_key,
+                    PairConstraint.decision == "different_work",
+                )
+                .limit(1)
             )
-        ) is not None
+            is not None
+        )

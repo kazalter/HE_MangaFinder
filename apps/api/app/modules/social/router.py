@@ -1,3 +1,4 @@
+from collections import defaultdict
 from datetime import UTC, datetime
 from typing import Annotated
 
@@ -82,94 +83,168 @@ def _account_read(account: SocialAccount) -> SocialAccountRead:
     return SocialAccountRead.model_validate(account).model_copy(update={"avatar_url": avatar_url})
 
 
-def _signal_read(session: Session, signal: ReleaseSignal) -> ReleaseSignalRead:
+def _signal_reads(session: Session, signals: list[ReleaseSignal]) -> list[ReleaseSignalRead]:
+    if not signals:
+        return []
     repository = SocialRepository(session)
-    author = repository.author(signal.author_id)
-    posts = repository.signal_posts(signal.id)
-    planned = session.get(PlannedRelease, signal.planned_release_id) if signal.planned_release_id else None
-    if planned and planned.status != "archived":
-        related = list(session.scalars(
-            select(SocialPost)
-            .join(ReleaseSignalPost, ReleaseSignalPost.post_id == SocialPost.id)
-            .join(ReleaseSignal, ReleaseSignal.id == ReleaseSignalPost.signal_id)
+    authors = repository.authors_by_ids(signal.author_id for signal in signals)
+    posts_by_signal = repository.signal_posts_by_ids(signal.id for signal in signals)
+    planned_ids = sorted(
+        {signal.planned_release_id for signal in signals if signal.planned_release_id is not None}
+    )
+    planned_map: dict[int, PlannedRelease] = (
+        {
+            item.id: item
+            for item in session.scalars(
+                select(PlannedRelease).where(PlannedRelease.id.in_(planned_ids))
+            )
+        }
+        if planned_ids
+        else {}
+    )
+    active_planned_ids = [
+        pid for pid, item in planned_map.items() if item.status != "archived"
+    ]
+    related_by_planned: dict[int, list[tuple[int, SocialPost]]] = defaultdict(list)
+    if active_planned_ids:
+        related_rows = session.execute(
+            select(ReleaseSignal.planned_release_id, ReleaseSignal.id, SocialPost)
+            .join(ReleaseSignalPost, ReleaseSignalPost.signal_id == ReleaseSignal.id)
+            .join(SocialPost, SocialPost.id == ReleaseSignalPost.post_id)
             .where(
-                ReleaseSignal.planned_release_id == planned.id,
-                ReleaseSignal.id != signal.id,
+                ReleaseSignal.planned_release_id.in_(active_planned_ids),
                 ReleaseSignal.status.not_in(["archived", "rejected"]),
             )
             .order_by(SocialPost.posted_at.desc(), SocialPost.id.desc())
-            .limit(20)
-        ))
-        posts = [*reversed(related), *posts]
-    return ReleaseSignalRead(
-        id=signal.id,
-        author_id=signal.author_id,
-        author_name=author.name if author else "已删除作者",
-        kind=signal.kind,
-        title=planned.title if planned and planned.status != "archived" else signal.title,
-        event_code=signal.event_code,
-        booth=signal.booth,
-        release_date=signal.release_date,
-        store_urls=signal.store_urls,
-        confidence=signal.confidence,
-        status=signal.status,
-        is_read=signal.is_read,
-        evidence=signal.evidence,
-        counter_evidence=signal.counter_evidence,
-        missing_information=signal.missing_information,
-        planned_release_id=signal.planned_release_id,
-        linked_group_id=signal.linked_group_id,
-        reviewed_by=signal.reviewed_by,
-        created_at=signal.created_at,
-        updated_at=signal.updated_at,
-        posts=[_post_read(post) for post in posts],
-    )
+        )
+        for pid, sid, post in related_rows:
+            if pid is not None:
+                related_by_planned[int(pid)].append((int(sid), post))
+
+    result: list[ReleaseSignalRead] = []
+    for signal in signals:
+        author = authors.get(signal.author_id)
+        posts = list(posts_by_signal.get(signal.id, ()))
+        planned = (
+            planned_map.get(signal.planned_release_id)
+            if signal.planned_release_id is not None
+            else None
+        )
+        if planned and planned.status != "archived":
+            related = [
+                post
+                for sid, post in related_by_planned.get(planned.id, ())
+                if sid != signal.id
+            ][:20]
+            posts = [*reversed(related), *posts]
+        result.append(
+            ReleaseSignalRead(
+                id=signal.id,
+                author_id=signal.author_id,
+                author_name=author.name if author else "已删除作者",
+                kind=signal.kind,
+                title=planned.title if planned and planned.status != "archived" else signal.title,
+                event_code=signal.event_code,
+                booth=signal.booth,
+                release_date=signal.release_date,
+                store_urls=signal.store_urls,
+                confidence=signal.confidence,
+                status=signal.status,
+                is_read=signal.is_read,
+                evidence=signal.evidence,
+                counter_evidence=signal.counter_evidence,
+                missing_information=signal.missing_information,
+                planned_release_id=signal.planned_release_id,
+                linked_group_id=signal.linked_group_id,
+                reviewed_by=signal.reviewed_by,
+                created_at=signal.created_at,
+                updated_at=signal.updated_at,
+                posts=[_post_read(post) for post in posts],
+            )
+        )
+    return result
+
+
+def _signal_read(session: Session, signal: ReleaseSignal) -> ReleaseSignalRead:
+    return _signal_reads(session, [signal])[0]
+
+
+def _planned_release_reads(
+    session: Session, items: list[PlannedRelease]
+) -> list[PlannedReleaseRead]:
+    if not items:
+        return []
+    authors = SocialRepository(session).authors_by_ids(item.author_id for item in items)
+    planned_ids = [item.id for item in items]
+    counts: dict[int, int] = {}
+    for start in range(0, len(planned_ids), 500):
+        batch = planned_ids[start : start + 500]
+        for pid, total in session.execute(
+            select(ReleaseSignal.planned_release_id, func.count())
+            .where(ReleaseSignal.planned_release_id.in_(batch))
+            .group_by(ReleaseSignal.planned_release_id)
+        ):
+            if pid is not None:
+                counts[int(pid)] = int(total)
+    return [
+        PlannedReleaseRead(
+            id=planned.id,
+            author_id=planned.author_id,
+            author_name=(
+                authors[planned.author_id].name
+                if planned.author_id in authors
+                else "已删除作者"
+            ),
+            title=planned.title,
+            status=planned.status,
+            release_date=planned.release_date,
+            event_code=planned.event_code,
+            booth=planned.booth,
+            linked_group_id=planned.linked_group_id,
+            suggested_group_id=planned.suggested_group_id,
+            signal_count=counts.get(planned.id, 0),
+            created_at=planned.created_at,
+            updated_at=planned.updated_at,
+        )
+        for planned in items
+    ]
 
 
 def _planned_release_read(session: Session, planned: PlannedRelease) -> PlannedReleaseRead:
-    author = SocialRepository(session).author(planned.author_id)
-    signal_count = int(
-        session.scalar(
-            select(func.count())
-            .select_from(ReleaseSignal)
-            .where(ReleaseSignal.planned_release_id == planned.id)
+    return _planned_release_reads(session, [planned])[0]
+
+
+def _activity_reads(session: Session, items: list[ActivityItem]) -> list[ActivityItemRead]:
+    if not items:
+        return []
+    repository = SocialRepository(session)
+    authors = repository.authors_by_ids(item.author_id for item in items)
+    posts_by_activity = repository.activity_posts_by_ids(item.id for item in items)
+    return [
+        ActivityItemRead(
+            id=activity.id,
+            author_id=activity.author_id,
+            author_name=(
+                authors[activity.author_id].name
+                if activity.author_id in authors
+                else "已删除作者"
+            ),
+            category=activity.category,
+            headline=activity.headline,
+            summary=activity.summary,
+            importance=activity.importance,
+            confidence=activity.confidence,
+            is_read=activity.is_read,
+            started_at=activity.started_at,
+            ended_at=activity.ended_at,
+            posts=[_post_read(post) for post in posts_by_activity.get(activity.id, ())],
         )
-        or 0
-    )
-    return PlannedReleaseRead(
-        id=planned.id,
-        author_id=planned.author_id,
-        author_name=author.name if author else "已删除作者",
-        title=planned.title,
-        status=planned.status,
-        release_date=planned.release_date,
-        event_code=planned.event_code,
-        booth=planned.booth,
-        linked_group_id=planned.linked_group_id,
-        suggested_group_id=planned.suggested_group_id,
-        signal_count=signal_count,
-        created_at=planned.created_at,
-        updated_at=planned.updated_at,
-    )
+        for activity in items
+    ]
 
 
 def _activity_read(session: Session, activity: ActivityItem) -> ActivityItemRead:
-    repository = SocialRepository(session)
-    author = repository.author(activity.author_id)
-    return ActivityItemRead(
-        id=activity.id,
-        author_id=activity.author_id,
-        author_name=author.name if author else "已删除作者",
-        category=activity.category,
-        headline=activity.headline,
-        summary=activity.summary,
-        importance=activity.importance,
-        confidence=activity.confidence,
-        is_read=activity.is_read,
-        started_at=activity.started_at,
-        ended_at=activity.ended_at,
-        posts=[_post_read(post) for post in repository.activity_posts(activity.id)],
-    )
+    return _activity_reads(session, [activity])[0]
 
 
 def _digest_read(session: Session, digest: AuthorDigest) -> AuthorDigestRead:
@@ -208,17 +283,24 @@ def _digest_read(session: Session, digest: AuthorDigest) -> AuthorDigestRead:
 def social_status(session: SessionDep) -> SocialStatusRead:
     settings = get_settings()
     repository = SocialRepository(session)
-    unread = len(
-        list(
-            session.scalars(
-                select(ReleaseSignal.id)
-                .where(ReleaseSignal.is_read.is_(False))
-                .where(ReleaseSignal.status.in_(["pending", "confirmed", "linked"]))
+    unread = int(
+        session.scalar(
+            select(func.count())
+            .select_from(ReleaseSignal)
+            .where(
+                ReleaseSignal.is_read.is_(False),
+                ReleaseSignal.status.in_(["pending", "confirmed", "linked"]),
             )
         )
+        or 0
     )
-    unread += len(
-        list(session.scalars(select(ActivityItem.id).where(ActivityItem.is_read.is_(False))))
+    unread += int(
+        session.scalar(
+            select(func.count())
+            .select_from(ActivityItem)
+            .where(ActivityItem.is_read.is_(False))
+        )
+        or 0
     )
     return SocialStatusRead(
         enabled=settings.social_enabled,
@@ -411,7 +493,7 @@ def list_radar(
     limit: Annotated[int, Query(ge=1, le=200)] = 100,
 ) -> list[ReleaseSignalRead]:
     rows = SocialRepository(session).list_signals(author_id, signal_status, limit)
-    return [_signal_read(session, signal) for signal in rows]
+    return _signal_reads(session, rows)
 
 
 @router.get("/social/planned-releases", response_model=list[PlannedReleaseRead])
@@ -434,7 +516,7 @@ def list_planned_releases(
     if not include_closed:
         statement = statement.where(PlannedRelease.status.not_in(["released", "cancelled"]))
     rows = list(session.scalars(statement.order_by(PlannedRelease.updated_at.desc()).limit(limit)))
-    return [_planned_release_read(session, item) for item in rows]
+    return _planned_release_reads(session, rows)
 
 
 @router.patch("/social/planned-releases/{planned_id}", response_model=PlannedReleaseRead)
@@ -468,7 +550,7 @@ def list_activity(
     limit: Annotated[int, Query(ge=1, le=300)] = 100,
 ) -> list[ActivityItemRead]:
     rows = SocialRepository(session).list_activities(author_id, category, limit)
-    return [_activity_read(session, item) for item in rows]
+    return _activity_reads(session, rows)
 
 
 @router.get("/authors/{author_id}/social-digest", response_model=AuthorDigestRead | None)
@@ -534,6 +616,16 @@ async def social_post_media(post_id: int, media_index: int, session: SessionDep)
     if item.get("type") != "image" or not source_url:
         raise HTTPException(status_code=404, detail="帖子图片不存在")
     archive = SocialMediaArchive(session, get_settings())
+    cached = archive.cached_file(post.id, media_index, source_url)
+    if cached is not None:
+        asset, path, touched = cached
+        if touched:
+            session.commit()
+        return FileResponse(
+            path,
+            media_type=asset.mime_type or "image/webp",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
     asset = await archive.archive(post.id, media_index, source_url)
     archive.apply_existing_importance(asset)
     archive.enforce_quota()

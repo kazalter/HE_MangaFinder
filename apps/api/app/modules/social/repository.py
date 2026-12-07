@@ -1,6 +1,8 @@
+from collections import defaultdict
+from collections.abc import Iterable
 from datetime import UTC, datetime
 
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.db.models import (
@@ -250,13 +252,56 @@ class SocialRepository:
         )
 
     def count_signals(self, status: str | None = None) -> int:
-        statement = select(ReleaseSignal.id)
+        statement = select(func.count()).select_from(ReleaseSignal)
         if status:
             statement = statement.where(ReleaseSignal.status == status)
-        return len(list(self.session.scalars(statement)))
+        return int(self.session.scalar(statement) or 0)
 
     def author(self, author_id: int) -> Author | None:
         return self.session.get(Author, author_id)
+
+    def authors_by_ids(self, author_ids: Iterable[int]) -> dict[int, Author]:
+        ids = sorted({int(aid) for aid in author_ids})
+        if not ids:
+            return {}
+        return {
+            author.id: author
+            for author in self.session.scalars(select(Author).where(Author.id.in_(ids)))
+        }
+
+    def signal_posts_by_ids(self, signal_ids: Iterable[int]) -> dict[int, list[SocialPost]]:
+        ids = sorted({int(sid) for sid in signal_ids})
+        grouped: dict[int, list[SocialPost]] = defaultdict(list)
+        if not ids:
+            return grouped
+        for start in range(0, len(ids), 500):
+            batch = ids[start : start + 500]
+            rows = self.session.execute(
+                select(ReleaseSignalPost.signal_id, SocialPost)
+                .join(SocialPost, SocialPost.id == ReleaseSignalPost.post_id)
+                .where(ReleaseSignalPost.signal_id.in_(batch))
+                .order_by(ReleaseSignalPost.signal_id, SocialPost.posted_at)
+            )
+            for sid, post in rows:
+                grouped[int(sid)].append(post)
+        return grouped
+
+    def activity_posts_by_ids(self, activity_ids: Iterable[int]) -> dict[int, list[SocialPost]]:
+        ids = sorted({int(aid) for aid in activity_ids})
+        grouped: dict[int, list[SocialPost]] = defaultdict(list)
+        if not ids:
+            return grouped
+        for start in range(0, len(ids), 500):
+            batch = ids[start : start + 500]
+            rows = self.session.execute(
+                select(ActivityItemPost.activity_id, SocialPost)
+                .join(SocialPost, SocialPost.id == ActivityItemPost.post_id)
+                .where(ActivityItemPost.activity_id.in_(batch))
+                .order_by(ActivityItemPost.activity_id, SocialPost.posted_at)
+            )
+            for aid, post in rows:
+                grouped[int(aid)].append(post)
+        return grouped
 
     def enqueue_notification(
         self,

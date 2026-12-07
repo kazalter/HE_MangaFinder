@@ -3,6 +3,7 @@ import re
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
+from weakref import WeakValueDictionary
 
 from app.providers.errors import ProviderError
 from app.providers.registry import ProviderRegistry
@@ -27,7 +28,7 @@ class CoverCacheService:
         self.cache_dir = cache_dir.resolve()
         self.providers = providers
         self.cache_dir.mkdir(parents=True, exist_ok=True)
-        self._locks: dict[str, asyncio.Lock] = {}
+        self._locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._fetch_limit = asyncio.Semaphore(6)
 
     async def get(
@@ -48,7 +49,10 @@ class CoverCacheService:
             return cached
 
         work_key = f"{provider_name}:{external_id}"
-        lock = self._locks.setdefault(work_key, asyncio.Lock())
+        lock = self._locks.get(work_key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[work_key] = lock
         async with lock:
             cached = await asyncio.to_thread(self._existing, folder, digest)
             if cached:

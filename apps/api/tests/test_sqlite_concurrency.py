@@ -322,7 +322,7 @@ async def test_concurrent_cover_and_social_workers_complete_without_lock_failure
     monkeypatch.setattr(worker_module.CoverFingerprintRefreshService, "run", fast_cover)
     monkeypatch.setattr(worker_module.SocialSyncService, "process_post", fast_post)
 
-    settings = Settings(poll_interval_seconds=0.02)
+    settings = Settings(poll_interval_seconds=0.02, _env_file=None)
     cover_worker = CoverWorkerThread(settings)
     social_worker = SocialProcessingWorkerThread(settings)
     cover_worker.start()

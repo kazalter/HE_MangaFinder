@@ -5,6 +5,7 @@ from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
 from difflib import SequenceMatcher
+from functools import lru_cache
 
 _OPEN_TO_GROUP = {"[": "[]", "【": "[]", "(": "()", "（": "()"}
 _CLOSE_TO_GROUP = {"]": "[]", "】": "[]", ")": "()", "）": "()"}
@@ -45,6 +46,11 @@ VERSION_PATTERNS: tuple[tuple[str, str], ...] = (
     (r"\bincomplete\b|未完成|缺[页頁]|落丁", "不完整版"),
     (r"(?<![a-z0-9])v\s*\d+(?:\.\d+)?\b", "修订版"),
 )
+_VERSION_COMBINED_RE = re.compile(
+    "|".join(f"(?:{pattern})" for pattern, _ in VERSION_PATTERNS),
+    re.IGNORECASE,
+)
+_IDENTITY_PUNCT_RE = re.compile(r"[^\w\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]+")
 
 _STATUS_NOISE_RE = re.compile(
     r"完[结結]|连载|連載|\bongoing\b|\bcompleted\b|\bincomplete\b",
@@ -365,7 +371,7 @@ def _author_variants(author_names: str | Iterable[str]) -> tuple[list[str], set[
 
 
 def _is_version_content(content: str) -> bool:
-    if any(re.search(pattern, content, re.IGNORECASE) for pattern, _ in VERSION_PATTERNS):
+    if _VERSION_COMBINED_RE.search(content):
         return True
     if _STATUS_NOISE_RE.search(content):
         return True
@@ -481,6 +487,7 @@ def normalize_title(title: str, author_name: str | Iterable[str] = "") -> str:
     return " ".join(value.split()).strip()
 
 
+@lru_cache(maxsize=4096)
 def extract_title_semantics(raw_title: str) -> TitleSemantics:
     """Extract non-mergeable work kind and part/volume semantics from raw title."""
     value = unicodedata.normalize("NFKC", html.unescape(raw_title))
@@ -558,6 +565,7 @@ def extract_title_semantics(raw_title: str) -> TitleSemantics:
     )
 
 
+@lru_cache(maxsize=4096)
 def prepare_identity_text(value: str) -> PreparedIdentityText:
     normalized = normalize_identity_text(value)
     return PreparedIdentityText(
@@ -569,12 +577,14 @@ def prepare_identity_text(value: str) -> PreparedIdentityText:
     )
 
 
+@lru_cache(maxsize=8192)
 def normalize_identity_text(value: str) -> str:
     normalized = unicodedata.normalize("NFKC", html.unescape(value)).casefold()
-    normalized = re.sub(r"[^\w\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]+", " ", normalized)
+    normalized = _IDENTITY_PUNCT_RE.sub(" ", normalized)
     return " ".join(normalized.split()).strip()
 
 
+@lru_cache(maxsize=4096)
 def parse_title_identity(raw_title: str, normalized_title: str) -> TitleIdentity:
     contexts: list[str] = []
     unfolded = unicodedata.normalize("NFKC", html.unescape(raw_title))

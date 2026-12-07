@@ -186,23 +186,39 @@ def _detail(group: WorkGroup) -> WorkGroupDetail:
                     label=membership.label,
                     missing_volumes=missing,
                 )
-        relation_rows = session.scalars(
-            select(WorkRelation).where(
-                or_(
-                    WorkRelation.source_group_id == group.id,
-                    WorkRelation.target_group_id == group.id,
+        relation_rows = list(
+            session.scalars(
+                select(WorkRelation).where(
+                    or_(
+                        WorkRelation.source_group_id == group.id,
+                        WorkRelation.target_group_id == group.id,
+                    )
                 )
             )
+        )
+        related_ids = {
+            relation.target_group_id
+            if relation.source_group_id == group.id
+            else relation.source_group_id
+            for relation in relation_rows
+        }
+        related_titles = (
+            dict(
+                session.execute(
+                    select(WorkGroup.id, WorkGroup.title).where(WorkGroup.id.in_(related_ids))
+                ).all()
+            )
+            if related_ids
+            else {}
         )
         for relation in relation_rows:
             outgoing = relation.source_group_id == group.id
             related_id = relation.target_group_id if outgoing else relation.source_group_id
-            related = session.get(WorkGroup, related_id)
             relations.append(
                 WorkRelationSummary(
                     id=relation.id,
                     related_group_id=related_id,
-                    related_title=related.title if related else "已删除作品",
+                    related_title=related_titles.get(related_id, "已删除作品"),
                     relation_type=relation.relation_type,
                     direction="outgoing" if outgoing else "incoming",
                 )
@@ -227,20 +243,29 @@ def _suggestion(
     latest_review: object | None = None,
     review_loaded: bool = False,
     queue: MergeReviewQueue | None = None,
+    group_cache: dict[int, object] | None = None,
+    cover_cache: dict[int, object] | None = None,
 ) -> MergeSuggestionRead:
     if source is None:
         source = repository.get(item.source_group_id)
     if target is None:
         target = repository.get(item.target_group_id)
     evidence = (
-        build_candidate_evidence(item, source, target)
+        build_candidate_evidence(
+            item,
+            source,
+            target,
+            group_cache=group_cache,  # type: ignore[arg-type]
+            cover_cache=cover_cache,  # type: ignore[arg-type]
+        )
         if source is not None and target is not None
         else None
     )
     if not review_loaded:
         latest_review = AgentReviewRepository(repository.session).latest_for_suggestion(item.id)
+    ev_digest = evidence_hash(evidence) if (latest_review and evidence) else None
     review_is_stale = bool(
-        latest_review and evidence and latest_review.evidence_hash != evidence_hash(evidence)
+        latest_review and ev_digest is not None and latest_review.evidence_hash != ev_digest
     )
     return MergeSuggestionRead(
         id=item.id,
@@ -254,8 +279,20 @@ def _suggestion(
         reasons=item.reasons or [],
         status=item.status,
         batch_eligible=bool(
-            queue and item.status == "pending" and source and target
-            and queue.tier(item, source, target, latest_review) == "high"
+            queue
+            and item.status == "pending"
+            and source
+            and target
+            and queue.tier(
+                item,
+                source,
+                target,
+                latest_review,
+                ev_hash=ev_digest,
+                group_cache=group_cache,
+                cover_cache=cover_cache,
+            )
+            == "high"
         ),
         agent_review=(
             review_read(latest_review, is_stale=review_is_stale) if latest_review else None
@@ -337,6 +374,8 @@ def list_suggestions(
         [item.id for item in items]
     )
     queue = MergeReviewQueue(session) if status == "pending" else None
+    group_cache: dict[int, object] = {}
+    cover_cache: dict[int, object] = {}
     return [
         _suggestion(
             item,
@@ -346,6 +385,8 @@ def list_suggestions(
             latest_review=latest_reviews.get(item.id),
             review_loaded=True,
             queue=queue,
+            group_cache=group_cache,
+            cover_cache=cover_cache,
         )
         for item in items
     ]

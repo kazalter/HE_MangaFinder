@@ -78,10 +78,12 @@ class JobRepository:
 
     def enqueue_agent_reviews(self, maximum: int | None = None) -> Job:
         active = self.session.scalar(
-            select(Job).where(
+            select(Job)
+            .where(
                 Job.kind == AGENT_REVIEW_SUGGESTIONS,
                 Job.status.in_([JobStatus.PENDING, JobStatus.RUNNING]),
             )
+            .limit(1)
         )
         if active:
             return active
@@ -93,10 +95,12 @@ class JobRepository:
 
     def enqueue_cover_fingerprint_refresh(self, force: bool = False) -> Job:
         active = self.session.scalar(
-            select(Job).where(
+            select(Job)
+            .where(
                 Job.kind == REFRESH_COVER_FINGERPRINTS,
                 Job.status.in_([JobStatus.PENDING, JobStatus.RUNNING]),
             )
+            .limit(1)
         )
         if active:
             if (
@@ -161,10 +165,12 @@ class JobRepository:
 
     def enqueue_daily_digest(self, force: bool = False) -> Job:
         active = self.session.scalar(
-            select(Job).where(
+            select(Job)
+            .where(
                 Job.kind == BUILD_DAILY_DIGEST,
                 Job.status.in_([JobStatus.PENDING, JobStatus.RUNNING]),
             )
+            .limit(1)
         )
         if active:
             if force:
@@ -176,31 +182,42 @@ class JobRepository:
         return job
 
     def enqueue_notification_delivery_if_needed(self) -> Job | None:
+        now = datetime.now(UTC)
         pending = self.session.scalar(
-            select(NotificationOutbox.id).where(
+            select(NotificationOutbox.id)
+            .where(
                 NotificationOutbox.status == "pending",
                 or_(
                     NotificationOutbox.next_attempt_at.is_(None),
-                    NotificationOutbox.next_attempt_at <= datetime.now(UTC),
+                    NotificationOutbox.next_attempt_at <= now,
                 ),
             )
+            .limit(1)
         )
-        pending_digest = self.session.scalar(
-            select(DailyDigestDelivery.id).where(
-                DailyDigestDelivery.status == "pending",
-                or_(
-                    DailyDigestDelivery.next_attempt_at.is_(None),
-                    DailyDigestDelivery.next_attempt_at <= datetime.now(UTC),
-                ),
+        pending_digest = (
+            None
+            if pending is not None
+            else self.session.scalar(
+                select(DailyDigestDelivery.id)
+                .where(
+                    DailyDigestDelivery.status == "pending",
+                    or_(
+                        DailyDigestDelivery.next_attempt_at.is_(None),
+                        DailyDigestDelivery.next_attempt_at <= now,
+                    ),
+                )
+                .limit(1)
             )
         )
         if pending is None and pending_digest is None:
             return None
         active = self.session.scalar(
-            select(Job).where(
+            select(Job)
+            .where(
                 Job.kind == DELIVER_NOTIFICATIONS,
                 Job.status.in_([JobStatus.PENDING, JobStatus.RUNNING]),
             )
+            .limit(1)
         )
         if active:
             return active

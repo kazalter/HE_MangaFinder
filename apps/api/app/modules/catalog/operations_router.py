@@ -4,7 +4,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from app.db.models import CatalogOperation
 from app.db.session import get_session
@@ -86,7 +86,12 @@ def list_operations(
 ):
     if session.get_bind().dialect.name != "sqlite":
         raise HTTPException(status_code=501, detail="当前数据库暂不支持整理记录")
-    statement = select(CatalogOperation).order_by(CatalogOperation.id.desc()).limit(limit)
+    statement = (
+        select(CatalogOperation)
+        .options(defer(CatalogOperation.reference_state))
+        .order_by(CatalogOperation.id.desc())
+        .limit(limit)
+    )
     if before_id is not None:
         statement = statement.where(CatalogOperation.id < before_id)
     return list(session.scalars(statement))

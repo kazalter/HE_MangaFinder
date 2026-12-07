@@ -43,7 +43,7 @@ def classify_provider_error(message: str | None) -> str:
     value = (message or "").lower()
     if "超时" in value or "timeout" in value or "timed out" in value:
         return "timeout"
-    if "代理" in value or "proxy" in value:
+    if "代理连接失败" in value or "proxy" in value:
         return "proxy"
     if "403" in value or "cloudflare" in value or "访问被拒绝" in value:
         return "forbidden"
@@ -53,6 +53,8 @@ def classify_provider_error(message: str | None) -> str:
         return "parse"
     if "候选域名" in value or "dns" in value or "连接失败" in value or "connect" in value:
         return "connection"
+    if "代理" in value:
+        return "proxy"
     if any(f"http {code}" in value for code in (500, 502, 503, 504)):
         return "unavailable"
     return "other"

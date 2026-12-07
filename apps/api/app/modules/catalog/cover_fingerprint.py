@@ -378,21 +378,11 @@ def _phash(image: Image.Image) -> str:
     size = _DCT_SIZE
     gray = image.convert("L").resize((size, size), Image.Resampling.LANCZOS)
     pixels = _pixels(gray)
-    row_dct = [
-        [
-            sum(
-                pixels[row * size + column] * _DCT_COSINES[u][column]
-                for column in range(size)
-            )
-            for row in range(size)
-        ]
-        for u in range(8)
-    ]
-    coefficients = [
-        sum(row_dct[u][row] * _DCT_COSINES[v][row] for row in range(size))
-        for v in range(8)
-        for u in range(8)
-    ]
+    rows = [pixels[offset : offset + size] for offset in range(0, size * size, size)]
+    sumprod = math.sumprod
+    cosines = _DCT_COSINES
+    row_dct = [[sumprod(row, cos_u) for row in rows] for cos_u in cosines]
+    coefficients = [sumprod(row_dct[u], cos_v) for cos_v in cosines for u in range(8)]
     threshold = statistics.median(coefficients[1:])
     bits = 0
     for coefficient in coefficients:

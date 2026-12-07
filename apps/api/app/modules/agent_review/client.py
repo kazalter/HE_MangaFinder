@@ -31,6 +31,24 @@ class OpenAICompatibleReviewer:
             raise AgentNotConfiguredError("Agent 未启用或尚未配置模型")
         self.settings = settings
         self._client = client
+        self._owned_client: httpx.AsyncClient | None = None
+
+    async def __aenter__(self) -> "OpenAICompatibleReviewer":
+        if self._client is None and self._owned_client is None:
+            self._owned_client = httpx.AsyncClient(
+                timeout=httpx.Timeout(self.settings.agent_timeout_seconds),
+                follow_redirects=True,
+            )
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.aclose()
+
+    async def aclose(self) -> None:
+        if self._owned_client is not None:
+            client = self._owned_client
+            self._owned_client = None
+            await client.aclose()
 
     async def review(self, evidence: CandidateEvidence) -> ReviewResponse:
         verdict_schema = AgentVerdict.model_json_schema()
@@ -68,8 +86,9 @@ class OpenAICompatibleReviewer:
         headers = {"Content-Type": "application/json"}
         if self.settings.agent_api_key:
             headers["Authorization"] = f"Bearer {self.settings.agent_api_key}"
-        owns_client = self._client is None
-        client = self._client or httpx.AsyncClient(
+        active_client = self._client or self._owned_client
+        owns_client = active_client is None
+        client = active_client or httpx.AsyncClient(
             timeout=httpx.Timeout(self.settings.agent_timeout_seconds),
             follow_redirects=True,
         )
