@@ -46,6 +46,7 @@ from app.modules.catalog.cover_fingerprint import (
     hash_distance,
     is_current_fingerprint,
 )
+from app.modules.catalog.discovery_links import move_discoveries
 from app.modules.catalog.group_repository import WorkGroupRepository
 from app.modules.catalog.invalidation import (
     authors_for_groups,
@@ -813,6 +814,7 @@ class AggregationService:
                 return source
             raise ValueError("两部作品存在不同的手工设置，请先解除冲突后合并")
         target.manual_metadata = {**source_overrides, **target_overrides}
+        moved_ids = [member.work_id for member in source.members]
         for member in list(source.members):
             source.members.remove(member)
             member.group = target
@@ -834,6 +836,8 @@ class AggregationService:
             ]:
                 sug_map.pop(key, None)
         self.session.flush()
+        # Rebind before deleting the old group triggers ON DELETE SET NULL.
+        move_discoveries(self.session, moved_ids, target.id)
         self._cache_remove_group(source.id)
         self.session.delete(source)
         self.recompute(target)
@@ -1376,6 +1380,7 @@ class AggregationService:
         )
         self.session.add(group)
         self.session.flush()
+        move_discoveries(self.session, [work.id], group.id)
         self.recompute(group)
         self._cache_add_group(group)
         return group
@@ -1389,6 +1394,7 @@ class AggregationService:
             )
         )
         self.session.flush()
+        move_discoveries(self.session, [work.id], group.id)
         self.recompute(group)
         self._cache_add_group(group)
         return group

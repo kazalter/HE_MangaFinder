@@ -94,6 +94,7 @@ def test_merge_undo_restores_cascaded_relations_and_metadata(session):
     session.commit()
     operation_id = journal.operation.id
     assert session.get(WorkGroup, source_id) is None
+    assert session.scalars(select(CatalogEvent)).one().group_id == target_id
     assert session.scalars(select(WorkRelation)).first() is None
     undo_operation(session, operation_id)
     session.commit()
@@ -385,3 +386,57 @@ def test_undo_merge_rejects_new_reference_to_existing_target(session):
     session.rollback()
     assert session.get(WorkGroup, source_id) is None
     assert session.get(CatalogOperation, operation_id).undone_at is None
+
+
+def test_discoveries_follow_automatic_merge_split_and_undo(session):
+    author, _, edition, target, source = catalog(session)
+    session.add(CatalogEvent(
+        author_id=author.id, group_id=source.id, work_id=edition.id, provider="test",
+        external_id="2", event_type="edition_discovered", title="second", state="read",
+    ))
+    session.commit()
+    svc = AggregationService(session)
+    svc.merge_groups(target, source, manual=False)
+    session.commit()
+    assert set(session.scalars(select(CatalogEvent.group_id))) == {target.id}
+    with record_operation(session, "split", [target.id], "split") as journal:
+        new = svc.split_member(target, edition.id)
+        journal.operation.group_ids = [target.id, new.id]
+    session.commit()
+    assert set(session.scalars(select(CatalogEvent.group_id))) == {new.id}
+    undo_operation(session, journal.operation.id)
+    session.commit()
+    assert set(session.scalars(select(CatalogEvent.group_id))) == {target.id}
+    assert set(session.scalars(select(CatalogEvent.state))) == {"read", "unread"}
+
+
+def test_backfill_preserves_old_merge_undo_and_checks_for_conflicts(session):
+    from app.modules.catalog.discovery_links import repair_discovery_groups
+
+    _, _, edition, target, source = catalog(session)
+    original_id = source.id
+    with record_operation(session, "merge", [target.id, source.id], "legacy") as journal:
+        # Reproduce the historical foreign-key cascade.
+        member = edition.group_membership
+        member.group = target
+        member.group_id = target.id
+        session.flush()
+        session.delete(source)
+    session.commit()
+    assert session.scalar(select(CatalogEvent.group_id)) is None
+    assert repair_discovery_groups(session) == 1
+    session.commit()
+    assert repair_discovery_groups(session) == 0
+    assert session.scalar(select(CatalogEvent.group_id)) == target.id
+    op_id = journal.operation.id
+    event_row = session.scalars(select(CatalogEvent)).one()
+    event_row.state = "read"
+    session.commit()
+    with pytest.raises(UndoConflict):
+        undo_operation(session, op_id)
+    assert session.scalar(select(CatalogEvent.group_id)) == target.id
+    event_row.state = "unread"
+    session.commit()
+    undo_operation(session, op_id)
+    session.commit()
+    assert session.scalar(select(CatalogEvent.group_id)) == original_id

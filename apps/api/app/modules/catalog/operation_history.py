@@ -14,6 +14,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.db.models import CatalogOperation
+from app.modules.catalog.discovery_links import relink_after_undo, restore_legacy_links
 
 TRACKED = (
     "work_groups",
@@ -252,6 +253,12 @@ def _assert_no_references(connection, parent: str, row: dict) -> None:
 def undo_operation(session: Session, operation_id: int) -> CatalogOperation:
     if session.get_bind().dialect.name != "sqlite":
         raise UndoConflict("当前数据库暂不支持撤销")
+    lock_catalog_write(session)
+    with session.begin_nested():
+        return _undo_locked(session, operation_id)
+
+
+def _undo_locked(session: Session, operation_id: int) -> CatalogOperation:
     operation = session.get(CatalogOperation, operation_id)
     if operation is None:
         raise LookupError("整理记录不存在")
@@ -266,7 +273,10 @@ def undo_operation(session: Session, operation_id: int) -> CatalogOperation:
     try:
         saved = operation.reference_state or {}
         parents = {name: set(values) for name, values in saved.get("parents", {}).items()}
-        if set(parents) != {"works", "work_groups"} or _reference_state(
+        if set(parents) != {"works", "work_groups"}:
+            raise UndoConflict("整理记录缺少关联信息")
+        repaired = restore_legacy_links(connection, operation_id, parents)
+        if _reference_state(
             connection, parents
         ) != saved.get("references"):
             raise UndoConflict("相关作品的关联已变化，无法安全撤销")
@@ -306,6 +316,7 @@ def undo_operation(session: Session, operation_id: int) -> CatalogOperation:
                     f"WHERE {_where(keys)}",
                     tuple(before[name] for name in names) + values,
                 )
+        relink_after_undo(connection, repaired, parents["works"])
         if connection.exec_driver_sql("PRAGMA foreign_key_check").first() is not None:
             raise UndoConflict("撤销会产生无效关联")
     except IntegrityError as exc:

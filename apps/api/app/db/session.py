@@ -57,6 +57,7 @@ def init_db() -> None:
         backfill_work_groups,
         prune_invalid_suggestions,
     )
+    from app.modules.catalog.discovery_links import repair_discovery_groups
     from app.modules.catalog.repairs import (
         remove_retired_provider_sources,
         repair_wnacg_upload_years,
@@ -70,6 +71,8 @@ def init_db() -> None:
         remove_retired_provider_sources(session)
         repair_wnacg_upload_years(session)
         backfill_work_groups(session)
+        if repair_discovery_groups(session):
+            session.commit()
         AggregationService(session).refresh_title_fingerprints()
         prune_invalid_suggestions(session)
         refresh_review_queue(session)
