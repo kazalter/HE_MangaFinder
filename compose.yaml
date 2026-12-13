@@ -12,6 +12,7 @@ services:
     ports:
       - "${MANGAFINDER_PORT:-8000}:8000"
     environment:
+      MF_HARNESS_SOCKET: /run/harness/api.sock
       MANGAFINDER_DATABASE_URL: sqlite:////app/data/mangafinder.db
       MANGAFINDER_DOWNLOADS_DIR: /app/data/downloads
       MANGAFINDER_DOWNLOADS_MAX_BYTES: ${MANGAFINDER_DOWNLOADS_MAX_BYTES:-0}
@@ -104,6 +105,7 @@ services:
       - default
       - clash_proxy
     volumes:
+      - {type: bind, source: /home/user1/.local/share/he-harness/ipc/mf, target: /run/harness, read_only: true, bind: {create_host_path: false}}
       - ${MANGAFINDER_DATA_DIR:-./data}:/app/data
       # 下载文件可以单独放到大容量 HDD；容器内路径保持不变。
       - ${MANGAFINDER_DOWNLOADS_HOST_DIR:-./data/downloads}:/app/data/downloads

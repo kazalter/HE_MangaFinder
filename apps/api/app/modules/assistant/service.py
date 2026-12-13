@@ -296,37 +296,40 @@ async def answer_question(
         "Authorization": f"Bearer {settings.agent_api_key}",
         "Content-Type": "application/json",
     }
-    try:
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(settings.agent_timeout_seconds),
-            follow_redirects=False,
-        ) as client:
-            response = await client.post(
-                f"{settings.agent_base_url.rstrip('/')}/chat/completions",
-                headers=headers,
-                json=payload,
-            )
-            response.raise_for_status()
-            body = response.json()
-            content = body["choices"][0]["message"]["content"]
-            if isinstance(content, list):
-                content = "".join(
-                    part.get("text", "") for part in content if isinstance(part, dict)
+    from .harness_client import via_harness
+    result = await via_harness(settings, owner_id, provider_messages, question, AssistantModelOutput)
+    if result is None:
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(settings.agent_timeout_seconds),
+                follow_redirects=False,
+            ) as client:
+                response = await client.post(
+                    f"{settings.agent_base_url.rstrip('/')}/chat/completions",
+                    headers=headers,
+                    json=payload,
                 )
-            if not isinstance(content, str):
-                raise ValueError("模型响应中没有文本")
-            decoded = json.loads(content)
-            result = AssistantModelOutput.model_validate(decoded)
-    except httpx.HTTPStatusError as exc:
-        raise HTTPException(
-            status_code=502,
-            detail=f"DeepSeek 接口暂时不可用（HTTP {exc.response.status_code}）",
-        ) from exc
-    except (httpx.HTTPError, KeyError, TypeError, ValueError, ValidationError) as exc:
-        raise HTTPException(
-            status_code=502,
-            detail="DeepSeek 暂时无法生成有效回答，请稍后重试",
-        ) from exc
+                response.raise_for_status()
+                body = response.json()
+                content = body["choices"][0]["message"]["content"]
+                if isinstance(content, list):
+                    content = "".join(
+                        part.get("text", "") for part in content if isinstance(part, dict)
+                    )
+                if not isinstance(content, str):
+                    raise ValueError("模型响应中没有文本")
+                decoded = json.loads(content)
+                result = AssistantModelOutput.model_validate(decoded)
+        except httpx.HTTPStatusError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"DeepSeek 接口暂时不可用（HTTP {exc.response.status_code}）",
+            ) from exc
+        except (httpx.HTTPError, KeyError, TypeError, ValueError, ValidationError) as exc:
+            raise HTTPException(
+                status_code=502,
+                detail="DeepSeek 暂时无法生成有效回答，请稍后重试",
+            ) from exc
 
     citation_indexes = list(
         dict.fromkeys(
