@@ -35,7 +35,10 @@ async def chat(
     enforce_chat_rate_limit(account.id)
     question = payload.messages[-1].content.strip()
     context = AssistantRepository(session).build_context(question)
-    return await answer_question(settings, payload.messages, context, account.id)
+    return await answer_question(
+        settings, payload.messages, context, account.id,
+        database_path=session.get_bind().url.database,
+    )
 
 
 @router.post("/proposals/{proposal_id}/confirm", response_model=AssistantConfirmResponse)

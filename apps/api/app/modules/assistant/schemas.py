@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, RootModel, model_validator
 
 
 class AssistantChatMessage(BaseModel):
@@ -66,6 +66,15 @@ class AssistantModelOutput(BaseModel):
     answer: str = Field(min_length=1, max_length=5000)
     citation_indexes: list[int] = Field(default_factory=list, max_length=12)
     proposal: AssistantProposalOutput | None = None
+
+
+class AssistantSQL(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    sql: str = Field(min_length=1, max_length=32768)
+
+
+class AssistantStep(RootModel[AssistantModelOutput | AssistantSQL]):
+    pass
 
 
 class AssistantPlannedReleasePatch(BaseModel):

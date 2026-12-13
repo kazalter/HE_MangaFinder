@@ -25,7 +25,7 @@ async def via_harness(settings, owner_id, messages, question, output_type):
             text = re.sub(r"^" + chr(96)*3 + r"(?:json)?\s*|\s*" + chr(96)*3 + "$", "", text)
             return output_type.model_validate(json.loads(text))
     except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
-        # Read-only inference, no tools. Only the original app can confirm a write.
+        # Inference only. SQL is evaluated separately on a read-only connection.
         import logging
         logging.getLogger(__name__).warning("Harness unavailable or invalid JSON, using MangaFinder chat fallback")
         return None
