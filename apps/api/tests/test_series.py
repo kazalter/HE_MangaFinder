@@ -131,3 +131,42 @@ def test_manual_series_correction_and_work_relations() -> None:
         assert [item.group_id for item in _series_read(session, corrected).members] == [
             third.id
         ]
+
+
+def test_candidate_author_filter_preserves_credits_and_bounds_queries():
+    from sqlalchemy import event
+
+    from app.modules.catalog.series_router import list_series
+
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    with Session(engine) as s:
+        artist, collaborator = Author(name="Artist"), Author(name="Collaborator")
+        s.add_all([artist, collaborator])
+        s.flush()
+        for volume in (1, 3):
+            group = _group(s, artist, f"Shared Vol. {volume}")
+            other = Work(title="Second edition")
+            s.add(other)
+            s.flush()
+            s.add(WorkGroupMember(group_id=group.id, work_id=other.id))
+            s.add(AuthorWork(author_id=collaborator.id, work_id=other.id))
+        author_id, coauthor_id = artist.id, collaborator.id
+        s.commit()
+    queries = []
+    event.listen(engine, "before_cursor_execute", lambda *args: queries.append(args[2]))
+    with Session(engine) as s:
+        service = SeriesService(s)
+        (candidate,) = service.candidates(author_id)
+        assert len(queries) == 2
+        assert candidate.author_ids == (author_id, coauthor_id)
+        assert candidate.missing_volumes == (2,)
+        assert service.candidates(coauthor_id) == [candidate]
+        service.create("Shared", [(gid, num) for gid, _, num in candidate.groups], manual=True)
+        s.commit()
+        queries.clear()
+        (row,) = list_series(s)
+        assert len(queries) == 2
+        assert row.missing_volumes == [2]
+        assert [m.title for m in row.members] == ["Shared Vol. 1", "Shared Vol. 3"]
+        assert not service.candidates(author_id)

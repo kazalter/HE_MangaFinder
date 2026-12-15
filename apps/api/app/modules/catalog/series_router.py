@@ -1,3 +1,4 @@
+from collections import defaultdict
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
@@ -22,26 +23,36 @@ router = APIRouter(prefix="/series", tags=["series"])
 SessionDep = Annotated[Session, Depends(get_session)]
 
 
-def _series_read(session: Session, series: Series) -> SeriesRead:
-    members = list(
-        session.scalars(
-            select(SeriesMember)
-            .where(SeriesMember.series_id == series.id)
-            .order_by(SeriesMember.volume_number, SeriesMember.group_id)
-        )
+def _members_by_series(
+    session: Session, series_id: int | None = None
+) -> dict[int, list[tuple[SeriesMember, str]]]:
+    statement = (
+        select(SeriesMember, WorkGroup.title)
+        .join(WorkGroup, SeriesMember.group_id == WorkGroup.id)
+        .order_by(SeriesMember.series_id, SeriesMember.volume_number, SeriesMember.group_id)
     )
+    if series_id is not None:
+        statement = statement.where(SeriesMember.series_id == series_id)
+    groups = defaultdict(list)
+    for member, title in session.execute(statement):
+        groups[member.series_id].append((member, title))
+    return groups
+
+
+def _series_read(session: Session, series: Series) -> SeriesRead:
+    return _summarize_series(series, _members_by_series(session, series.id).get(series.id, []))
+
+
+def _summarize_series(series: Series, members: list[tuple[SeriesMember, str]]) -> SeriesRead:
     values: list[SeriesMemberRead] = []
     numbers: set[int] = set()
-    for member in members:
-        group = session.get(WorkGroup, member.group_id)
-        if not group:
-            continue
+    for member, title in members:
         if member.volume_number is not None:
             numbers.add(member.volume_number)
         values.append(
             SeriesMemberRead(
-                group_id=group.id,
-                title=group.title,
+                group_id=member.group_id,
+                title=title,
                 volume_number=member.volume_number,
                 label=member.label,
                 confidence=member.confidence,
@@ -81,7 +92,8 @@ def _relation_read(session: Session, relation: WorkRelation) -> WorkRelationRead
 @router.get("", response_model=list[SeriesRead])
 def list_series(session: SessionDep) -> list[SeriesRead]:
     rows = list(session.scalars(select(Series).order_by(Series.title, Series.id)))
-    return [_series_read(session, item) for item in rows]
+    members = _members_by_series(session) if rows else {}
+    return [_summarize_series(item, members.get(item.id, [])) for item in rows]
 
 
 @router.get("/candidates", response_model=list[SeriesCandidateRead])

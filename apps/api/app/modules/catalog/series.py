@@ -7,8 +7,15 @@ from dataclasses import dataclass
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
-from app.db.models import Series, SeriesMember, WorkGroup, WorkRelation
-from app.modules.catalog.group_repository import WorkGroupRepository
+from app.db.models import (
+    AuthorWork,
+    Series,
+    SeriesMember,
+    Work,
+    WorkGroup,
+    WorkGroupMember,
+    WorkRelation,
+)
 from app.modules.catalog.title_identity import (
     extract_title_semantics,
     iter_top_level_brackets,
@@ -111,27 +118,41 @@ class SeriesService:
         self.session = session
 
     def candidates(self, author_id: int | None = None) -> list[SeriesCandidate]:
+        # Filter the groups, not the joined editions: a collaborator on a
+        # different edition must still be part of the series identity.
+        statement = (
+            select(WorkGroup.id, WorkGroup.title, Work.title, AuthorWork.author_id)
+            .select_from(WorkGroup)
+            .join(WorkGroupMember, WorkGroupMember.group_id == WorkGroup.id)
+            .join(Work, Work.id == WorkGroupMember.work_id)
+            .outerjoin(AuthorWork, AuthorWork.work_id == Work.id)
+            .order_by(WorkGroup.first_source_at.desc(), WorkGroup.title, WorkGroup.id)
+        )
+        if author_id is not None:
+            matching = (
+                select(WorkGroupMember.group_id)
+                .join(AuthorWork, AuthorWork.work_id == WorkGroupMember.work_id)
+                .where(AuthorWork.author_id == author_id)
+            )
+            statement = statement.where(WorkGroup.id.in_(matching))
+        titles: dict[int, str] = {}
+        editions: dict[int, set[str]] = defaultdict(set)
+        credits: dict[int, set[int]] = defaultdict(set)
+        for gid, title, source, aid in self.session.execute(statement):
+            titles[gid] = title
+            editions[gid].add(source)
+            if aid is not None:
+                credits[gid].add(aid)
+
         buckets: dict[
-            tuple[str, tuple[int, ...]], list[tuple[WorkGroup, NumberedTitle]]
+            tuple[str, tuple[int, ...]], list[tuple[int, NumberedTitle]]
         ] = defaultdict(list)
-        for group in WorkGroupRepository(self.session).list_groups(author_id):
-            parsed = parse_numbered_title(
-                group.title, *(member.work.title for member in group.members)
-            )
-            if not parsed:
+        for gid, title in titles.items():
+            parsed = parse_numbered_title(title, *editions[gid])
+            if not parsed or not credits[gid]:
                 continue
-            author_ids = tuple(
-                sorted(
-                    {
-                        author.id
-                        for member in group.members
-                        for author in member.work.authors
-                    }
-                )
-            )
-            if not author_ids:
-                continue
-            buckets[(parsed.normalized_base, author_ids)].append((group, parsed))
+            authors = tuple(sorted(credits[gid]))
+            buckets[(parsed.normalized_base, authors)].append((gid, parsed))
 
         assigned_group_ids = set(self.session.scalars(select(SeriesMember.group_id)))
         result: list[SeriesCandidate] = []
@@ -140,7 +161,7 @@ class SeriesService:
             if (
                 len(items) < 2
                 or len(distinct_numbers) != len(items)
-                or any(group.id in assigned_group_ids for group, _ in items)
+                or any(gid in assigned_group_ids for gid, _ in items)
             ):
                 continue
             ordered = sorted(items, key=lambda item: item[1].number)
@@ -156,8 +177,7 @@ class SeriesService:
                     normalized_title=normalized,
                     author_ids=author_ids,
                     groups=tuple(
-                        (group.id, group.title, parsed.number)
-                        for group, parsed in ordered
+                        (gid, titles[gid], parsed.number) for gid, parsed in ordered
                     ),
                     missing_volumes=missing,
                 )
