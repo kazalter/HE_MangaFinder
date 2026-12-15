@@ -4,8 +4,12 @@ import { api } from '../lib/api'
 import { failureLabels, sourceLabels } from '../lib/sourceLabels'
 import type { DashboardData, DashboardTrendPoint, SourceHealth } from '../types'
 import './Statistics.css'
+import { AuthorStatistics } from './AuthorStatistics'
 
 const number = new Intl.NumberFormat('zh-CN')
+const scanTime = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
+})
 const percent = new Intl.NumberFormat('zh-CN', { style: 'percent', maximumFractionDigits: 1 })
 
 function Trend({ points }: { points: DashboardTrendPoint[] }) {
@@ -55,7 +59,8 @@ function Trend({ points }: { points: DashboardTrendPoint[] }) {
             {points[Math.round(tick * (points.length - 1) / 3)].date.slice(5).replace('-', '/')}
           </span>)}
         </div>
-        <div className="stats-current"><span>{label}</span><small>UTC</small></div>
+        <div className="stats-current"><span>{label}</span><small>北京时间</small></div>
+        <small className="stats-explainer">按发现时的记录统计。首次发现计为新作品，后续版本计为新版本。</small>
       </>}
     </section>
   )
@@ -97,6 +102,10 @@ function SourceDetails({ source }: { source: SourceHealth }) {
         <div><dt>失败</dt><dd>{number.format(source.failed)} 次</dd></div>
         <div><dt>平均耗时</dt><dd>{source.scans ? (source.average_duration_ms / 1000).toFixed(1) + ' 秒' : '—'}</dd></div>
       </dl>
+      <div className="stats-last-scan">
+        <span>{source.last_success_at ? '最近成功 ' + scanTime.format(new Date(source.last_success_at)) : '暂无成功记录'}</span>
+        {source.current_checked_authors > 0 && <span>最近检查正常 {source.current_checked_authors - source.current_failed_authors} / {source.current_checked_authors} 位作者</span>}
+      </div>
       {failures.length > 0 && <p>失败原因　{failures.map(([key, count]) =>
         (failureLabels[key] ?? key) + ' ' + number.format(count)
       ).join(' · ')}</p>}
@@ -130,9 +139,12 @@ function Report({ data }: { data: DashboardData }) {
 interface Props {
   refreshKey: number
   onTodoCount: (count: number) => void
+  onOpenWorks: (authorId: number) => void
 }
 
-export default function Statistics({ refreshKey, onTodoCount }: Props) {
+export default function Statistics({ refreshKey, onTodoCount, onOpenWorks }: Props) {
+  const [authors, setAuthors] = useState(() => new URLSearchParams(window.location.search).get('section') === 'authors')
+  const [authorDays, setAuthorDays] = useState(0)
   const [days, setDays] = useState(30)
   const [refresh, setRefresh] = useState(0)
   const [data, setData] = useState<DashboardData | null>(null)
@@ -151,21 +163,37 @@ export default function Statistics({ refreshKey, onTodoCount }: Props) {
     return () => { cancelled = true }
   }, [days, refresh, refreshKey, onTodoCount])
 
+  function switchSection(showAuthors: boolean) {
+    setAuthors(showAuthors)
+    const url = new URL(window.location.href)
+    if (showAuthors) url.searchParams.set('section', 'authors')
+    else url.searchParams.delete('section')
+    window.history.replaceState(null, '', url)
+  }
+
   return (
     <div className="statistics">
       <header className="stats-heading">
         <h1>数据统计</h1>
         <div className="stats-tools">
           <div role="group" aria-label="统计时段">
-            {[7, 30, 90].map(value => (
-              <button key={value} aria-pressed={days === value} onClick={() => setDays(value)}>近 {value} 天</button>
+            {(authors ? [0, 7, 30, 90] : [7, 30, 90]).map(value => (
+              <button key={value} aria-pressed={(authors ? authorDays : days) === value}
+                onClick={() => authors ? setAuthorDays(value) : setDays(value)}>
+                {value ? '近 ' + value + ' 天' : '全部'}
+              </button>
             ))}
           </div>
-          <button aria-label="刷新统计" title="刷新统计" disabled={!failed && !data}
+          <button aria-label="刷新统计" title="刷新统计" disabled={!authors && !failed && !data}
             onClick={() => setRefresh(value => value + 1)}><ArrowClockwise size={18} /></button>
         </div>
       </header>
-      {failed ? <div className="stats-message" role="alert">
+      <nav className="stats-tabs" aria-label="统计分类">
+        <button aria-pressed={!authors} onClick={() => switchSection(false)}>资料库概览</button>
+        <button aria-pressed={authors} onClick={() => switchSection(true)}>作者统计</button>
+      </nav>
+      {authors ? <AuthorStatistics period={authorDays} refreshKey={refreshKey} refresh={refresh} onOpenWorks={onOpenWorks} />
+      : failed ? <div className="stats-message" role="alert">
         统计数据加载失败<button onClick={() => setRefresh(value => value + 1)}>重试</button>
       </div> : data ? <Report data={data} /> : <div className="stats-message" role="status">
         <span className="spinner" /> 正在加载统计…

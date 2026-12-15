@@ -38,7 +38,7 @@ afterEach(() => {
 it('counts all completed scans, exposes individual days, and reports pending work', async () => {
   const onTodoCount = vi.fn()
   dashboard.mockResolvedValue(data)
-  render(<Statistics refreshKey={0} onTodoCount={onTodoCount} />)
+  render(<Statistics onOpenWorks={vi.fn()} refreshKey={0} onTodoCount={onTodoCount} />)
   expect(await screen.findByText('80%')).toBeInTheDocument()
   expect(dashboard).toHaveBeenCalledWith(30)
   expect(onTodoCount).toHaveBeenCalledWith(6)
@@ -53,7 +53,7 @@ it('keeps the latest range if an older response arrives late', async () => {
   let finish!: (value: DashboardData) => void
   dashboard.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
     .mockResolvedValueOnce({ ...data, period_days: 7, trend: [], source_health: [] })
-  render(<Statistics refreshKey={0} onTodoCount={vi.fn()} />)
+  render(<Statistics onOpenWorks={vi.fn()} refreshKey={0} onTodoCount={vi.fn()} />)
   fireEvent.click(screen.getByRole('button', { name: '近 7 天' }))
   expect(await screen.findByText('暂无已完成的扫描')).toBeInTheDocument()
   expect(dashboard).toHaveBeenLastCalledWith(7)
@@ -66,12 +66,12 @@ it('keeps the latest range if an older response arrives late', async () => {
 it('retries a failed request and reloads the selected range after a library change', async () => {
   const onTodoCount = vi.fn()
   dashboard.mockRejectedValueOnce(new Error('offline')).mockResolvedValue(data)
-  const { rerender } = render(<Statistics refreshKey={0} onTodoCount={onTodoCount} />)
+  const { rerender } = render(<Statistics onOpenWorks={vi.fn()} refreshKey={0} onTodoCount={onTodoCount} />)
   fireEvent.click(await screen.findByRole('button', { name: '重试' }))
   expect(await screen.findByText('80%')).toBeInTheDocument()
   fireEvent.click(screen.getByRole('button', { name: '近 90 天' }))
   expect(await screen.findByText('80%')).toBeInTheDocument()
-  rerender(<Statistics refreshKey={1} onTodoCount={onTodoCount} />)
+  rerender(<Statistics onOpenWorks={vi.fn()} refreshKey={1} onTodoCount={onTodoCount} />)
   expect(await screen.findByText('80%')).toBeInTheDocument()
   expect(dashboard.mock.calls).toEqual([[30], [30], [90], [90]])
 })

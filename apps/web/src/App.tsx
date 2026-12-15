@@ -325,6 +325,7 @@ export default function App() {
     if (libraryMode === 'workspace') url.searchParams.delete('view')
     else url.searchParams.set('view', libraryMode)
     if (libraryMode !== 'authors') url.searchParams.delete('radar')
+    if (libraryMode !== 'stats') url.searchParams.delete('section')
     if (libraryMode === 'works' && selectedId !== null) url.searchParams.set('author', String(selectedId))
     else url.searchParams.delete('author')
     window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`)
@@ -694,7 +695,7 @@ export default function App() {
           ? <Suspense fallback={<section className="settings-loading"><span className="spinner" /> 正在读取系统设置…</section>}><SystemSettings onClose={() => setSettingsOpen(false)} /></Suspense>
           : libraryMode === 'stats'
             ? <Suspense fallback={<section className="settings-loading"><span className="spinner" /> 正在加载统计…</section>}>
-                <Statistics refreshKey={syncSeq} onTodoCount={setStatsTodoCount} />
+                <Statistics refreshKey={syncSeq} onTodoCount={setStatsTodoCount} onOpenWorks={openAuthorWorks} />
               </Suspense>
           : libraryMode === 'workspace'
             ? <Workspace

@@ -455,6 +455,17 @@ export interface DashboardTrendPoint {
   editions: number
 }
 
+export interface IntakeReport {
+  today: string
+  library: DashboardTrendPoint[]
+  authors: {
+    author_id: number
+    name: string
+    subscribed_on: string
+    days: DashboardTrendPoint[]
+  }[]
+}
+
 export interface SourceHealth {
   provider: string
   scans: number

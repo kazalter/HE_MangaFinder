@@ -1,4 +1,4 @@
-import type { ActivityItem, AgentStatus, AssistantMessage, AssistantReply, AiConfig, Author, AuthorDigest, CatalogEvent, CatalogOperation, Chapter, ConfigAuthStatus, ConnectionTestResult, DashboardData, FailedDownload, ImageSearchMatch, Job, MergeSuggestion, PlannedRelease, NotificationConfig, ReleaseSignal, SeriesCandidate, SocialAccount, SocialAccountSuggestion, SocialPost, SocialStatus, Source, SystemConfig, Work, WorkGroup, WorkGroupDetail, WorkMetadataPatch } from '../types'
+import type { ActivityItem, AgentStatus, AssistantMessage, AssistantReply, AiConfig, Author, AuthorDigest, CatalogEvent, CatalogOperation, Chapter, ConfigAuthStatus, ConnectionTestResult, DashboardData, FailedDownload, ImageSearchMatch, IntakeReport, Job, MergeSuggestion, PlannedRelease, NotificationConfig, ReleaseSignal, SeriesCandidate, SocialAccount, SocialAccountSuggestion, SocialPost, SocialStatus, Source, SystemConfig, Work, WorkGroup, WorkGroupDetail, WorkMetadataPatch } from '../types'
 
 function cookie(name: string): string | undefined {
   return document.cookie.split(';').map((item) => item.trim()).find((item) => item.startsWith(`${name}=`))?.slice(name.length + 1)
@@ -125,6 +125,7 @@ export const api = {
     method: 'PATCH', body: JSON.stringify({ group_id: groupId }),
   }),
   sources: () => request<Source[]>('/sources'),
+  intake: () => request<IntakeReport>('/dashboard/intake'),
   dashboard: (days = 30) => request<DashboardData>(`/dashboard?days=${days}`),
   discoveryInbox: (state = 'unread', offset = 0) =>
     request<CatalogEvent[]>(`/discovery-inbox?state=${encodeURIComponent(state)}&limit=100&offset=${offset}`),
