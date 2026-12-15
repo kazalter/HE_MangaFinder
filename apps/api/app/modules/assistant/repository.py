@@ -2,8 +2,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from urllib.parse import urlsplit
 
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session, selectinload
 
 from app.db.models import (
     ActivityItem,
@@ -107,14 +107,21 @@ class AssistantRepository:
             citation_index_by_url[url] = index
             return index
 
+        group_query = select(WorkGroup).options(
+            selectinload(WorkGroup.members)
+            .selectinload(WorkGroupMember.work)
+            .load_only(Work.id, Work.title, Work.cover_url)
+            .raiseload("*")
+        )
         if scope_author_id is not None:
-            group_ids = select(WorkGroupMember.group_id).join(
-                AuthorWork, AuthorWork.work_id == WorkGroupMember.work_id
-            ).where(AuthorWork.author_id == scope_author_id)
+            group_ids = (
+                select(WorkGroupMember.group_id)
+                .join(AuthorWork, AuthorWork.work_id == WorkGroupMember.work_id)
+                .where(AuthorWork.author_id == scope_author_id)
+            )
             groups = list(
                 self.session.scalars(
-                    select(WorkGroup)
-                    .where(WorkGroup.id.in_(group_ids))
+                    group_query.where(WorkGroup.id.in_(group_ids))
                     .order_by(WorkGroup.latest_source_at.desc(), WorkGroup.updated_at.desc())
                     .limit(20)
                 )
@@ -162,9 +169,9 @@ class AssistantRepository:
         else:
             groups = list(
                 self.session.scalars(
-                    select(WorkGroup)
-                    .order_by(WorkGroup.latest_source_at.desc(), WorkGroup.updated_at.desc())
-                    .limit(20)
+                    group_query.order_by(
+                        WorkGroup.latest_source_at.desc(), WorkGroup.updated_at.desc()
+                    ).limit(20)
                 )
             )
             signals = list(
@@ -204,24 +211,22 @@ class AssistantRepository:
             )
 
         normalized_question = _normalize(question)
-        matching_group_rows = self.session.execute(
-            select(WorkGroup.id, WorkGroup.title)
-        ).all()
+        matching_group_rows = self.session.execute(select(WorkGroup.id, WorkGroup.title)).all()
         matching_group_ids = [
             group_id
             for group_id, title in matching_group_rows
             if len(_normalize(title)) >= 2 and _normalize(title) in normalized_question
         ][:5]
         if matching_group_ids:
-            matched_groups = [
-                group
-                for group_id in matching_group_ids
-                if (group := self.session.get(WorkGroup, group_id)) is not None
-            ]
+            matched = {
+                group.id: group
+                for group in self.session.scalars(
+                    group_query.where(WorkGroup.id.in_(matching_group_ids))
+                )
+            }
+            matched_groups = [matched[key] for key in matching_group_ids if key in matched]
             existing_ids = {group.id for group in matched_groups}
-            groups = matched_groups + [
-                group for group in groups if group.id not in existing_ids
-            ]
+            groups = matched_groups + [group for group in groups if group.id not in existing_ids]
             groups = groups[:25]
 
         matching_planned_rows = self.session.execute(
@@ -233,11 +238,13 @@ class AssistantRepository:
             if len(_normalize(title)) >= 2 and _normalize(title) in normalized_question
         ][:5]
         if matching_planned_ids:
-            matched_planned = [
-                item
-                for planned_id in matching_planned_ids
-                if (item := self.session.get(PlannedRelease, planned_id)) is not None
-            ]
+            matches = {
+                item.id: item
+                for item in self.session.scalars(
+                    select(PlannedRelease).where(PlannedRelease.id.in_(matching_planned_ids))
+                )
+            }
+            matched_planned = [matches[key] for key in matching_planned_ids if key in matches]
             existing_planned_ids = {item.id for item in matched_planned}
             planned = matched_planned + [
                 item for item in planned if item.id not in existing_planned_ids
@@ -246,32 +253,35 @@ class AssistantRepository:
 
         group_map = {item.id: item for item in groups}
         planned_map = {item.id: item for item in planned}
+        group_names: dict[int, set[str]] = {}
+        if group_map:
+            for gid, name in self.session.execute(
+                select(WorkGroupMember.group_id, Author.name)
+                .join(AuthorWork, AuthorWork.work_id == WorkGroupMember.work_id)
+                .join(Author, Author.id == AuthorWork.author_id)
+                .where(WorkGroupMember.group_id.in_(group_map))
+                .distinct()
+            ):
+                group_names.setdefault(gid, set()).add(name)
         group_data: list[dict[str, object]] = []
         for group in groups:
-            work_ids = [member.work_id for member in group.members]
-            group_authors: list[str] = []
-            if work_ids:
-                group_authors = sorted(
-                    {
-                        item.name
-                        for item in self.session.scalars(
-                            select(Author)
-                            .join(AuthorWork, AuthorWork.author_id == Author.id)
-                            .where(AuthorWork.work_id.in_(work_ids))
-                        )
-                    }
-                )
+            group_authors = sorted(group_names.get(group.id, ()))
             overrides = group.manual_metadata or {}
             safe_overrides = {
                 key: (
-                    _short(value, 800)
-                    if key == "description" and isinstance(value, str)
-                    else value
+                    _short(value, 800) if key == "description" and isinstance(value, str) else value
                 )
                 for key, value in overrides.items()
-                if key in {
-                    "title", "description", "status", "year", "language", "tags",
-                    "cover_work_id", "preferred_work_id",
+                if key
+                in {
+                    "title",
+                    "description",
+                    "status",
+                    "year",
+                    "language",
+                    "tags",
+                    "cover_work_id",
+                    "preferred_work_id",
                 }
             }
             group_data.append(
@@ -299,9 +309,22 @@ class AssistantRepository:
                 }
             )
 
+        post_ids = {item.primary_post_id for item in [*signals, *activities]}
+        posts = (
+            {
+                row.id: row
+                for row in self.session.execute(
+                    select(
+                        SocialPost.id, SocialPost.url, SocialPost.posted_at, SocialPost.text
+                    ).where(SocialPost.id.in_(post_ids))
+                )
+            }
+            if post_ids
+            else {}
+        )
         signal_data: list[dict[str, object]] = []
         for signal in signals:
-            post = self.session.get(SocialPost, signal.primary_post_id)
+            post = posts.get(signal.primary_post_id)
             post_url = _safe_url(post.url) if post else None
             reference = citation(
                 f"{author_names.get(signal.author_id, '作者')}：{signal.title or signal.kind}",
@@ -326,20 +349,32 @@ class AssistantRepository:
                 }
             )
 
+        event_details = (
+            {
+                row.id: (row.catalog_title, row.source_url)
+                for row in self.session.execute(
+                    select(
+                        CatalogEvent.id,
+                        func.coalesce(WorkGroup.title, Work.title).label("catalog_title"),
+                        WorkSource.source_url,
+                    )
+                    .select_from(CatalogEvent)
+                    .outerjoin(WorkGroup, WorkGroup.id == CatalogEvent.group_id)
+                    .outerjoin(Work, Work.id == CatalogEvent.work_id)
+                    .outerjoin(
+                        WorkSource,
+                        (WorkSource.provider == CatalogEvent.provider)
+                        & (WorkSource.external_id == CatalogEvent.external_id),
+                    )
+                    .where(CatalogEvent.id.in_([item.id for item in events]))
+                )
+            }
+            if events
+            else {}
+        )
         event_data: list[dict[str, object]] = []
         for event in events:
-            group = group_map.get(event.group_id) if event.group_id else None
-            if not group and event.group_id:
-                group = self.session.get(WorkGroup, event.group_id)
-            work = self.session.get(Work, event.work_id) if event.work_id else None
-            source_url = self.session.scalar(
-                select(WorkSource.source_url)
-                .where(
-                    WorkSource.provider == event.provider,
-                    WorkSource.external_id == event.external_id,
-                )
-                .limit(1)
-            )
+            catalog_title, source_url = event_details.get(event.id, (None, None))
             reference = citation(f"{event.provider}：{event.title}", source_url)
             event_data.append(
                 {
@@ -350,14 +385,14 @@ class AssistantRepository:
                     "state": event.state,
                     "provider": event.provider,
                     "discovered_at": _iso(event.created_at),
-                    "catalog_title": group.title if group else work.title if work else None,
+                    "catalog_title": catalog_title,
                     "citation_index": reference,
                 }
             )
 
         activity_data: list[dict[str, object]] = []
         for activity in activities:
-            post = self.session.get(SocialPost, activity.primary_post_id)
+            post = posts.get(activity.primary_post_id)
             post_url = _safe_url(post.url) if post else None
             reference = citation(
                 f"{author_names.get(activity.author_id, '作者')}：{activity.headline}",
