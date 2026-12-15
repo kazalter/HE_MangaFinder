@@ -255,7 +255,7 @@ async def _resolve_targets(
     name_errors: list[str] = []
     unconfirmed: list[AuthorIdentityUnconfirmedError] = []
     seen_norm_queries: set[str] = set()
-    dirty_identity = False
+    pending_identities: list[tuple[str, str, str]] = []
 
     for query in search_names:
         norm_query = normalize_query_key(query)
@@ -328,19 +328,7 @@ async def _resolve_targets(
             name_errors.append(f"{query}: {exc}")
             continue
 
-        _save_identity_cache(
-            session,
-            author_id=author.id,
-            provider_name=provider.name,
-            normalized_query=norm_query,
-            author_cfg_sig=author_cfg_sig,
-            rule_version=provider.identity_rule_version,
-            resolved_identity=resolved_id,
-            resolved_name=resolved_name,
-            ttl_hours=settings.catalog_identity_cache_ttl_hours,
-            now=now,
-        )
-        dirty_identity = True
+        pending_identities.append((norm_query, resolved_id, resolved_name))
         scan_sig = f"{provider.scan_config_signature(identity_key)}:{author_cfg_sig}"
         if identity_key not in targets_by_identity:
             targets_by_identity[identity_key] = ScanTarget(
@@ -355,9 +343,37 @@ async def _resolve_targets(
         else:
             targets_by_identity[identity_key].queries.append(query)
 
-    if dirty_identity:
+    # Avoid autoflushing an earlier alias while resolving the next one.
+    for norm_query, resolved_id, resolved_name in pending_identities:
+        _save_identity_cache(
+            session,
+            author_id=author.id,
+            provider_name=provider.name,
+            normalized_query=norm_query,
+            author_cfg_sig=author_cfg_sig,
+            rule_version=provider.identity_rule_version,
+            resolved_identity=resolved_id,
+            resolved_name=resolved_name,
+            ttl_hours=settings.catalog_identity_cache_ttl_hours,
+            now=now,
+        )
+    if pending_identities:
         session.commit()
     return list(targets_by_identity.values()), name_errors, unconfirmed
+
+
+def _read_scan_state(
+    session: Session, author_id: int, provider_name: str, target: ScanTarget
+) -> ProviderScanState | None:
+    return session.scalar(
+        select(ProviderScanState)
+        .where(
+            ProviderScanState.author_id == author_id,
+            ProviderScanState.provider == provider_name,
+            ProviderScanState.identity_key == target.identity_key,
+        )
+        .execution_options(populate_existing=True)
+    )
 
 
 def _get_or_init_scan_state(
@@ -367,13 +383,7 @@ def _get_or_init_scan_state(
     target: ScanTarget,
     now: datetime,
 ) -> ProviderScanState:
-    state = session.scalar(
-        select(ProviderScanState).where(
-            ProviderScanState.author_id == author_id,
-            ProviderScanState.provider == provider_name,
-            ProviderScanState.identity_key == target.identity_key,
-        )
-    )
+    state = _read_scan_state(session, author_id, provider_name, target)
     if state is None:
         state = ProviderScanState(
             author_id=author_id,
@@ -401,7 +411,7 @@ def _get_or_init_scan_state(
 
 
 def _choose_scan_window(
-    state: ProviderScanState,
+    state: ProviderScanState | None,
     *,
     coverage_cap: int,
     settings: Settings,
@@ -413,6 +423,11 @@ def _choose_scan_window(
     deep_budget = min(coverage_cap, max(1, settings.catalog_deep_scan_max_pages_per_run))
     deep_interval_runs = max(1, settings.catalog_deep_reconcile_interval_runs)
     deep_interval_delta = timedelta(hours=max(1, settings.catalog_deep_reconcile_interval_hours))
+
+    if state is None:
+        if requested_scan_mode == "recent":
+            return "recent", 1, recent_pages
+        return "deep", 1, deep_budget
 
     deep_due = False
     if requested_scan_mode == "deep":
@@ -575,9 +590,9 @@ async def run_incremental_provider_scan(
     planned_releases = PlannedReleaseService(session)
 
     for target in targets:
-        state = _get_or_init_scan_state(
-            session, author.id, provider.name, target, current_now
-        )
+        state = _read_scan_state(session, author.id, provider.name, target)
+        if state is not None and state.config_signature != target.scan_config_signature:
+            state = None
 
         coverage_cap = max(1, provider.max_search_pages)
         effective_mode, start_page, max_page_this_run = _choose_scan_window(
@@ -625,10 +640,6 @@ async def run_incremental_provider_scan(
 
             if active_target.identity_key != target.identity_key:
                 target = active_target
-                state = _get_or_init_scan_state(
-                    session, author.id, provider.name, target, current_now
-                )
-                session.commit()
                 if page != 1:
                     page = 1
                     continue
@@ -713,6 +724,7 @@ async def run_incremental_provider_scan(
 
             # Write works first, decide whether aggregation is needed, then commit atomically.
             try:
+                page_new = page_updated = page_known = 0
                 touched_works: list[Work] = []
                 pending_events: list[tuple[Work, str]] = []
                 for work in page_unique:
@@ -722,14 +734,12 @@ async def run_incremental_provider_scan(
                     if result.source_created or result.author_link_created:
                         touched_works.append(result.work)
                         pending_events.append((result.work, work.external_id))
-                        outcome.new_count += 1
-                        record_metric("new_works")
+                        page_new += 1
                     elif result.metadata_changed:
                         touched_works.append(result.work)
-                        outcome.updated_count += 1
-                        record_metric("updated_works")
+                        page_updated += 1
                     else:
-                        record_metric("known_works")
+                        page_known += 1
 
                 ran_agg = await aggregation.sync_author_after_writes(
                     author,
@@ -737,8 +747,6 @@ async def run_incremental_provider_scan(
                     prefetched_covers=prefetched,
                     force=force_aggregation,
                 )
-                if ran_agg:
-                    outcome.aggregation_ran = True
                 emit_catalog_sync_outputs(
                     session,
                     author_id=author.id,
@@ -787,6 +795,12 @@ async def run_incremental_provider_scan(
                 target_failed = True
                 break
 
+            outcome.new_count += page_new
+            outcome.updated_count += page_updated
+            outcome.aggregation_ran |= bool(ran_agg)
+            record_metric("new_works", page_new)
+            record_metric("updated_works", page_updated)
+            record_metric("known_works", page_known)
             if page >= total_pages:
                 break
             page += 1

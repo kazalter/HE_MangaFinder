@@ -627,6 +627,8 @@ async def test_db_commit_failure_rolls_back_cursor_and_items(
         works = list(session.scalars(select(Work)))
         assert len(works) == 1
         assert state.deep_cursor_page == 2
+        assert res["new"] == 1
+        assert session.scalar(select(ProviderScanRun.new_count)) == 1
 
 
 async def test_force_refresh_bypasses_caches_within_detail_budget(
@@ -683,3 +685,42 @@ async def test_force_refresh_bypasses_caches_within_detail_budget(
             await service.discover_author(author.id, force_refresh=True)
             assert len(tag_lookups) == 1
             assert len(detail_calls) == 3
+
+
+async def test_initial_and_reconfigured_scan_leave_sqlite_writer_free(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    from app.db.session import configure_sqlite_engine
+    from app.providers.wnacg import WnacgProvider
+
+    db = tmp_path / "scan.db"
+    engine = create_engine(f"sqlite:///{db}")
+    configure_sqlite_engine(engine)
+    Base.metadata.create_all(engine)
+    calls = []
+
+    class Probe(WnacgProvider):
+        async def fetch_search_page(self, author_name, *, page=1, author_names=None):
+            with closing(sqlite3.connect(db, timeout=0.05)) as other:
+                other.execute("BEGIN IMMEDIATE")
+                other.rollback()
+            calls.append(page)
+            item = DiscoveredWork(external_id="1", title="Demo", source_url="https://test/1")
+            return [item], 1
+
+    provider = Probe("UA", ["https://example.test"])
+    try:
+        with Session(engine, expire_on_commit=False) as session:
+            author = Author(name="A")
+            session.add(author)
+            session.commit()
+            service = DiscoveryService(session, ProviderRegistry([provider]))
+            await service.discover_author(author.id)
+            author.provider_query_names = {"wnacg": "A"}
+            session.commit()
+            await service.discover_author(author.id)
+            assert calls == [1, 1]
+    finally:
+        await provider.close()
+        engine.dispose()
