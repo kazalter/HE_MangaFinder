@@ -173,3 +173,46 @@ def test_backup_rejects_empty_manifest_and_non_catalog_payload() -> None:
     }
     with pytest.raises(ValueError, match="目录数据格式"):
         verify_backup(archive_with(manifest, payload))
+
+
+def test_export_batches_sources_authors_and_series():
+    from sqlalchemy import event
+
+    from app.db.models import Series, SeriesMember
+
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    with Session(engine) as session:
+        session.add_all([Author(id=1, name="A"), Author(id=2, name="B")])
+        for i in range(1, 41):
+            work = Work(id=i, title=f"Edition {i}")
+            for provider in ("second", "first"):
+                work.sources.append(
+                    WorkSource(
+                        provider=provider, external_id=str(i), source_url=f"https://test/{i}"
+                    )
+                )
+            group = WorkGroup(id=i, title=f"Volume {i}")
+            group.members.append(WorkGroupMember(work=work))
+            session.add(group)
+            for aid in (1, 2):
+                session.add(AuthorWork(author_id=aid, work_id=i))
+            if i % 2:
+                session.add(Series(id=i, title=str(i), normalized_title=str(i)))
+            session.add(
+                SeriesMember(
+                    series_id=i if i % 2 else i - 1, group_id=i, volume_number=2 if i % 2 else 1
+                )
+            )
+        session.commit()
+    queries = []
+    event.listen(engine, "before_cursor_execute", lambda *args: queries.append(args[2]))
+    with Session(engine) as session:
+        data = CatalogExportService(session).export()
+        assert len(queries) <= 12
+        assert len(data["works"]) == 40
+        assert set(data["works"][0]["author_ids"]) == {1, 2}
+        assert [s["provider"] for s in data["works"][0]["sources"]] == ["second", "first"]
+        assert data["work_groups"][0]["member_work_ids"] == [1]
+        assert len(data["series"]) == 20
+        assert [m["group_id"] for m in data["series"][0]["members"]] == [2, 1]

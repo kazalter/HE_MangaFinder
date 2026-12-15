@@ -1,4 +1,5 @@
 import json
+from collections import defaultdict
 from datetime import UTC, datetime
 from hashlib import sha256
 from io import BytesIO
@@ -7,7 +8,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, raiseload, selectinload
 
 from app.db.models import (
     Author,
@@ -18,7 +19,6 @@ from app.db.models import (
     Work,
     WorkGroup,
     WorkRelation,
-    WorkSource,
 )
 
 BACKUP_FORMAT = "mangafinder-backup-v1"
@@ -74,8 +74,24 @@ class CatalogExportService:
 
     def export(self) -> dict[str, Any]:
         authors = list(self.session.scalars(select(Author).order_by(Author.id)))
-        works = list(self.session.scalars(select(Work).order_by(Work.id)))
-        groups = list(self.session.scalars(select(WorkGroup).order_by(WorkGroup.id)))
+        works = list(
+            self.session.scalars(
+                select(Work)
+                .options(
+                    raiseload("*"),
+                    selectinload(Work.sources),
+                    selectinload(Work.authors).load_only(Author.id),
+                )
+                .order_by(Work.id)
+            )
+        )
+        groups = list(
+            self.session.scalars(
+                select(WorkGroup)
+                .options(raiseload("*"), selectinload(WorkGroup.members))
+                .order_by(WorkGroup.id)
+            )
+        )
         return {
             "format": BACKUP_FORMAT,
             "generated_at": datetime.now(UTC).isoformat(),
@@ -187,11 +203,7 @@ class CatalogExportService:
         return output.getvalue()
 
     def _work(self, work: Work) -> dict[str, Any]:
-        sources = list(
-            self.session.scalars(
-                select(WorkSource).where(WorkSource.work_id == work.id).order_by(WorkSource.id)
-            )
-        )
+        sources = sorted(work.sources, key=lambda source: source.id)
         return {
             "id": work.id,
             "title": work.title,
@@ -218,12 +230,18 @@ class CatalogExportService:
 
     def _series(self) -> list[dict[str, Any]]:
         result: list[dict[str, Any]] = []
-        for item in self.session.scalars(select(Series).order_by(Series.id)):
-            members = self.session.scalars(
-                select(SeriesMember)
-                .where(SeriesMember.series_id == item.id)
-                .order_by(SeriesMember.volume_number, SeriesMember.group_id)
+        rows = list(self.session.scalars(select(Series).order_by(Series.id)))
+        if not rows:
+            return result
+        by_series: dict[int, list[SeriesMember]] = defaultdict(list)
+        for member in self.session.scalars(
+            select(SeriesMember).order_by(
+                SeriesMember.series_id, SeriesMember.volume_number, SeriesMember.group_id
             )
+        ):
+            by_series[member.series_id].append(member)
+        for item in rows:
+            members = by_series[item.id]
             result.append(
                 {
                     "id": item.id,
