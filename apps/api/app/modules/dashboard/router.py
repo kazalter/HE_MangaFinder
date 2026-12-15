@@ -4,12 +4,14 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.orm import Session
 
 from app.db.session import get_session
+from app.modules.dashboard.intake import intake_report
 from app.modules.dashboard.repository import DashboardRepository
 from app.modules.dashboard.schemas import (
     CatalogEventBulkUpdate,
     CatalogEventRead,
     CatalogEventStateUpdate,
     DashboardRead,
+    IntakeReport,
 )
 
 router = APIRouter(tags=["dashboard"])
@@ -22,6 +24,11 @@ def dashboard(
     days: Annotated[int, Query(ge=7, le=365)] = 30,
 ) -> DashboardRead:
     return DashboardRepository(session).dashboard(days)
+
+
+@router.get("/dashboard/intake", response_model=IntakeReport)
+def dashboard_intake(session: SessionDep) -> IntakeReport:
+    return intake_report(session)
 
 
 @router.get("/discovery-inbox", response_model=list[CatalogEventRead])

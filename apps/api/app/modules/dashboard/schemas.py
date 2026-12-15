@@ -23,6 +23,19 @@ class TrendPoint(BaseModel):
     editions: int = 0
 
 
+class AuthorIntake(BaseModel):
+    author_id: int
+    name: str
+    subscribed_on: str
+    days: list[TrendPoint]
+
+
+class IntakeReport(BaseModel):
+    today: str
+    library: list[TrendPoint]
+    authors: list[AuthorIntake]
+
+
 class SourceHealth(BaseModel):
     provider: str
     scans: int

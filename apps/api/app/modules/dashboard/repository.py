@@ -28,6 +28,7 @@ from app.modules.dashboard.schemas import (
     TrendPoint,
     UpcomingRelease,
 )
+from app.modules.dashboard.time import REPORT_TZ
 from app.modules.media.urls import _PROXIED_PROVIDERS
 from app.providers.errors import classify_provider_error
 
@@ -38,11 +39,12 @@ class DashboardRepository:
 
     def dashboard(self, period_days: int) -> DashboardRead:
         now = datetime.now(UTC)
-        since = now - timedelta(days=period_days)
+        start = now.astimezone(REPORT_TZ).date() - timedelta(days=period_days - 1)
+        since = datetime.combine(start, datetime.min.time(), tzinfo=REPORT_TZ)
         event_rows = list(
             self.session.execute(
                 select(CatalogEvent.created_at, CatalogEvent.event_type).where(
-                    CatalogEvent.created_at >= since
+                    CatalogEvent.created_at >= since, CatalogEvent.created_at <= now
                 )
             ).all()
         )
@@ -283,13 +285,14 @@ class DashboardRepository:
     def _trend(
         events: list[tuple[datetime, str]], now: datetime, period_days: int
     ) -> list[TrendPoint]:
+        today = now.astimezone(REPORT_TZ).date()
         dates = [
-            (now - timedelta(days=offset)).date().isoformat()
+            (today - timedelta(days=offset)).isoformat()
             for offset in reversed(range(period_days))
         ]
         values = {date: {"works": 0, "editions": 0} for date in dates}
         for created_at, event_type in events:
-            key = created_at.date().isoformat()
+            key = created_at.astimezone(REPORT_TZ).date().isoformat()
             if key not in values:
                 continue
             field = "works" if event_type == "work_discovered" else "editions"
