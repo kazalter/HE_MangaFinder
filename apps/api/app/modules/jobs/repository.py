@@ -4,6 +4,7 @@ from sqlalchemy import case, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.db.models import DailyDigestDelivery, Job, JobStatus, NotificationOutbox
+from app.modules.catalog.operation_history import lock_catalog_write
 
 DISCOVER_AUTHOR = "discover_author"
 DOWNLOAD_CHAPTER = "download_chapter"
@@ -27,13 +28,33 @@ class JobRepository:
         trigger: str = "manual",
         providers: list[str] | None = None,
     ) -> Job:
+        # Serialize discovery deduplication with concurrent API/scheduler enqueues.
+        lock_catalog_write(self.session)
         active = self.session.scalars(
-            select(Job).where(
+            select(Job)
+            .where(
                 Job.kind == DISCOVER_AUTHOR,
                 Job.status.in_([JobStatus.PENDING, JobStatus.RUNNING]),
+                Job.payload["author_id"].as_integer() == author_id,
             )
+            .order_by(Job.id)
+            .execution_options(populate_existing=True)
         )
-        existing = next((job for job in active if job.payload.get("author_id") == author_id), None)
+        existing = None
+        for job in active:
+            if job.status == JobStatus.PENDING:
+                existing = job
+                continue
+            # Running workers have already captured the payload. Only coalesce
+            # requests they actually cover. Merge any remainder into a pending job.
+            running_trigger = job.payload.get("trigger", "manual")
+            if running_trigger != "provider_retry":
+                if trigger != "force" or running_trigger == "force":
+                    return job
+            elif trigger == "provider_retry":
+                providers = sorted(set(providers or ()) - set(job.payload.get("providers", ())))
+                if not providers:
+                    return job
         if existing:
             existing_trigger = str(existing.payload.get("trigger", "manual"))
             if trigger == "provider_retry":

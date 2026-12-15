@@ -2,7 +2,8 @@ import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import or_, select
+from sqlalchemy import case, func, or_, select
+from sqlalchemy.orm import Session
 
 from app.core.config import Settings
 from app.db.models import AuthorDigest, SocialPost, SocialPostProcessing
@@ -52,59 +53,83 @@ class SocialScheduler:
                 logger.exception("Social scheduler failed")
                 await asyncio.sleep(60)
 
+    def _queue_post_processing(self, session: Session, jobs: JobRepository) -> None:
+        cutoff = datetime.now(UTC) - timedelta(hours=1)
+        retry = (SocialPostProcessing.status == "retry") & (
+            SocialPostProcessing.updated_at <= cutoff
+        )
+        statement = (
+            select(SocialPost.id, SocialPost.media, SocialPost.content_hash, SocialPostProcessing)
+            .outerjoin(SocialPostProcessing, SocialPostProcessing.post_id == SocialPost.id)
+            .where(SocialPost.post_type != "retweet")
+            .order_by(retry.desc(), SocialPost.posted_at.desc(), SocialPost.id.desc())
+        )
+        sqlite = session.get_bind().dialect.name == "sqlite"
+        eligible = retry
+        if self.settings.social_ocr_enabled:
+            backfill = or_(
+                (SocialPostProcessing.post_id.is_(None))
+                & or_(SocialPost.ocr_text.is_(None), SocialPost.ocr_text == ""),
+                (SocialPostProcessing.status == "done")
+                & SocialPostProcessing.ocr_status.in_(["retry", "disabled"])
+                & (SocialPostProcessing.updated_at <= cutoff),
+            )
+            if sqlite:
+                # Check media before applying the limit. Plain-text posts must
+                # never hide older images or block retries of failed analysis.
+                media = func.json_each(SocialPost.media).table_valued("type", "value")
+                obj = case((media.c.type == "object", media.c.value), else_="{}")
+                has_image = (
+                    select(1)
+                    .select_from(media)
+                    .where(
+                        func.json_extract(obj, "$.type") == "image",
+                        func.json_extract(obj, "$.url") != "",
+                    )
+                    .correlate(SocialPost)
+                    .exists()
+                )
+                backfill = backfill & has_image
+            eligible = retry | backfill
+        statement = statement.where(eligible)
+        if sqlite:
+            statement = statement.limit(20)
+        else:
+            statement = statement.execution_options(yield_per=100)
+
+        queued = 0
+        for post_id, media_items, content_hash, state in session.execute(statement):
+            if not sqlite and (not state or state.status != "retry") and not any(
+                item.get("type") == "image" and item.get("url")
+                for item in (media_items or [])
+                if isinstance(item, dict)
+            ):
+                continue
+            if state is None:
+                state = SocialPostProcessing(
+                    post_id=post_id,
+                    content_hash=content_hash,
+                    status="pending",
+                    ocr_status="pending",
+                    backfill_only=True,
+                )
+                session.add(state)
+            else:
+                if state.status == "done":
+                    state.backfill_only = True
+                state.status = "pending"
+            jobs.enqueue_social_post(post_id)
+            queued += 1
+            if queued >= 20:
+                break
+
     def enqueue_due(self, *, include_account_syncs: bool = True) -> None:
         with SessionLocal() as session:
             jobs = JobRepository(session)
             if include_account_syncs:
                 for account in SocialRepository(session).due_accounts(datetime.now(UTC)):
                     jobs.enqueue_social_sync(account.id)
-            if self.settings.social_ocr_enabled:
-                now = datetime.now(UTC)
-                candidates = session.execute(
-                    select(SocialPost, SocialPostProcessing)
-                    .outerjoin(SocialPostProcessing, SocialPostProcessing.post_id == SocialPost.id)
-                    .where(
-                        SocialPost.post_type != "retweet",
-                        or_(
-                            (SocialPostProcessing.post_id.is_(None))
-                            & or_(SocialPost.ocr_text.is_(None), SocialPost.ocr_text == ""),
-                            (SocialPostProcessing.status == "done")
-                            & (SocialPostProcessing.ocr_status.in_(["retry", "disabled"]))
-                            & (SocialPostProcessing.updated_at <= now - timedelta(hours=1)),
-                            (SocialPostProcessing.status == "retry")
-                            & (SocialPostProcessing.updated_at <= now - timedelta(hours=1)),
-                        ),
-                    )
-                    .order_by(SocialPost.posted_at.desc())
-                    .limit(200)
-                )
-                queued = 0
-                for post, state in candidates:
-                    if not any(
-                        item.get("type") == "image" and item.get("url")
-                        for item in (post.media or [])
-                        if isinstance(item, dict)
-                    ):
-                        continue
-                    if state is None and post.ocr_text:
-                        continue
-                    if state is None:
-                        state = SocialPostProcessing(
-                            post_id=post.id,
-                            content_hash=post.content_hash,
-                            status="pending",
-                            ocr_status="pending",
-                            backfill_only=True,
-                        )
-                        session.add(state)
-                    else:
-                        if state.status == "done":
-                            state.backfill_only = True
-                        state.status = "pending"
-                    jobs.enqueue_social_post(post.id)
-                    queued += 1
-                    if queued >= 20:
-                        break
+            self._queue_post_processing(session, jobs)
             if self.settings.social_agent_configured:
                 now = datetime.now(UTC)
                 retry_authors = session.scalars(

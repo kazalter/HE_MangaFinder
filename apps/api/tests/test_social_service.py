@@ -475,3 +475,42 @@ async def test_sync_jobs_resume_processing_and_build_digest(tmp_path, monkeypatc
     assert await processor.run_once()
     with factory() as session:
         assert session.scalar(select(AuthorDigest)) is not None
+
+
+@pytest.mark.parametrize("ocr_enabled", [True, False])
+def test_retry_text_independent_of_ocr_and_backfill_older_images(monkeypatch, ocr_enabled):
+    from datetime import timedelta
+
+    from sqlalchemy.orm import sessionmaker
+
+    from app.db.models import Job, SocialPostProcessing
+    from app.modules.social.scheduler import SocialScheduler
+
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(engine)
+    now = datetime.now(UTC)
+    with factory.begin() as s:
+        s.add(Author(id=1, name="Example"))
+        s.flush()
+        s.add(SocialAccount(id=1, author_id=1, handle="example"))
+        s.flush()
+        for i in range(1, 203):
+            media = [{"type": "image", "url": "https://test/img"}] if i == 202 else []
+            s.add(SocialPost(
+                id=i, account_id=1, platform_post_id=str(i), url="https://test/post",
+                content_hash=str(i), posted_at=now - timedelta(hours=i), media=media,
+            ))
+        s.flush()
+        s.add(SocialPostProcessing(
+            post_id=1, content_hash="1", status="retry", updated_at=now - timedelta(days=1)
+        ))
+    monkeypatch.setattr("app.modules.social.scheduler.SessionLocal", factory)
+    settings = Settings(social_ocr_enabled=ocr_enabled, social_daily_digest_enabled=False)
+    scheduler = SocialScheduler(settings)
+    scheduler.enqueue_due(include_account_syncs=False)
+    scheduler.enqueue_due(include_account_syncs=False)
+    with factory() as s:
+        payloads = s.scalars(select(Job.payload).order_by(Job.id))
+        assert [p["post_id"] for p in payloads] == ([1, 202] if ocr_enabled else [1])
+    engine.dispose()

@@ -120,3 +120,29 @@ async def test_failed_job_rolls_back_uncommitted_business_writes(
         assert failed.error == "发现任务中途失败"
         names = set(session.scalars(select(Author.name)))
         assert names == {"原作者"}
+
+
+def test_manual_refresh_during_run_queues_one_followup(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'jobs.db'}")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(engine, expire_on_commit=False)
+    with factory() as worker, factory() as api:
+        jobs = JobRepository(worker)
+        jobs.enqueue_discovery(1, trigger="provider_retry", providers=["a"])
+        worker.commit()
+        running = jobs.claim_next()
+        requests = JobRepository(api)
+        same = requests.enqueue_discovery(1, trigger="provider_retry", providers=["a"])
+        assert same.id == running.id
+        follow = requests.enqueue_discovery(1, trigger="provider_retry", providers=["a", "b"])
+        assert follow.payload["providers"] == ["b"]
+        assert requests.enqueue_discovery(1).id == follow.id != running.id
+        api.commit()
+        assert requests.enqueue_discovery(1).id == follow.id
+        api.commit()
+        worker.refresh(running)
+        assert running.payload["trigger"] == "provider_retry"
+        jobs.succeed(running)
+        assert jobs.claim_next().payload == {"author_id": 1, "trigger": "manual"}
+        assert jobs.claim_next() is None
+    engine.dispose()
