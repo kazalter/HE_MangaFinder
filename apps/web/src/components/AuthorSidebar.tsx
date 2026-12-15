@@ -4,6 +4,7 @@ import {
   CaretDoubleLeft,
   CaretDoubleRight,
   ChartBar,
+  House,
   Check,
   GearSix,
   ListMagnifyingGlass,
@@ -332,6 +333,12 @@ export const AuthorSidebar = memo(function AuthorSidebar({
             >
               作者 <span>{authors.length}</span>
             </button>
+            <button
+              className={libraryMode === 'stats' && !settingsActive ? 'active' : ''}
+              onClick={() => navigateMode('stats')}
+            >
+              统计
+            </button>
           </nav>
 
           <section className="library-find-author">
@@ -424,11 +431,12 @@ export const AuthorSidebar = memo(function AuthorSidebar({
           <button ref={expandButtonRef} onClick={expandSidebar} aria-label="展开资料库导航" title="展开资料库导航"><CaretDoubleRight size={21} /></button>
           <nav aria-label="快捷导航">
             <button className={libraryMode === 'workspace' && !settingsActive ? 'active' : ''} onClick={() => navigateMode('workspace')} aria-label="工作台" title="工作台">
-              <ChartBar size={21} />
+              <House size={21} />
               {todoBadge && <em className="collapsed-badge">{todoBadge}</em>}
             </button>
             <button className={libraryMode === 'works' && !settingsActive ? 'active' : ''} onClick={() => navigateMode('works')} aria-label="作品库" title="作品库"><SquaresFour size={21} /></button>
             <button className={libraryMode === 'authors' && !settingsActive ? 'active' : ''} onClick={() => navigateMode('authors')} aria-label="作者中心" title="作者中心"><User size={22} /></button>
+            <button className={libraryMode === 'stats' && !settingsActive ? 'active' : ''} onClick={() => navigateMode('stats')} aria-label="统计" title="统计"><ChartBar size={21} /></button>
           </nav>
           <div>
             <button onClick={() => onOpenAssistant?.()} aria-label="AI 助手" title="AI 助手"><Sparkle size={21} /></button>

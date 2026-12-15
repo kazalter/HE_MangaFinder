@@ -15,6 +15,7 @@ import type { AgentStatus, Author, DashboardData, Edition, Job, MergeSuggestion,
 const loadWorkDetail = () => import('./components/WorkDetail').then((m) => ({ default: m.WorkDetail }))
 const WorkDetail = lazy(loadWorkDetail)
 const AuthorDirectory = lazy(() => import('./components/AuthorDirectory').then((m) => ({ default: m.AuthorDirectory })))
+const Statistics = lazy(() => import('./components/Statistics'))
 const ImageSearch = lazy(() => import('./components/ImageSearch').then((m) => ({ default: m.ImageSearch })))
 const AssistantChat = lazy(() => import('./components/AssistantChat').then((m) => ({ default: m.AssistantChat })))
 const SystemSettings = lazy(() => import('./components/SystemSettings').then((m) => ({ default: m.SystemSettings })))
@@ -23,7 +24,7 @@ type ViewMode = 'cards' | 'covers' | 'list'
 type WorkFilter = 'all' | 'ongoing' | 'completed' | 'multi' | 'review'
 type WorkSort = 'first' | 'updated' | 'title' | 'year' | 'editions'
 type GroupMode = 'none' | 'author'
-export type LibraryMode = 'workspace' | 'works' | 'authors'
+export type LibraryMode = 'workspace' | 'works' | 'authors' | 'stats'
 
 const JOB_LABELS: Record<string, string> = {
   discover_author: '作品发现',
@@ -50,11 +51,11 @@ function savedLibraryMode(): LibraryMode {
   const requested = params.get('view')
   if (requested === 'workspace' || requested === 'todo' || requested === 'overview') return 'workspace'
   if (requested === 'authors') return 'authors'
-  if (requested === 'works') return 'works'
+  if (requested === 'works' || requested === 'stats') return requested
   try {
     const stored = window.localStorage.getItem('mangafinder:library-mode')
     if (stored === 'overview' || stored === 'todo' || stored === 'workspace') return 'workspace'
-    if (stored === 'works' || stored === 'authors') return stored
+    if (stored === 'works' || stored === 'authors' || stored === 'stats') return stored
   } catch {
     // Ignore storage errors and use default workspace view.
   }
@@ -174,6 +175,7 @@ export default function App() {
   const [suggestions, setSuggestions] = useState<MergeSuggestion[]>([])
   const [seriesCandidates, setSeriesCandidates] = useState<SeriesCandidate[]>([])
   const [agentStatus, setAgentStatus] = useState<AgentStatus | null>(null)
+  const [statsTodoCount, setStatsTodoCount] = useState(0)
   const [dashboard, setDashboard] = useState<DashboardData | null>(null)
   const [openedWork, setOpenedWork] = useState<WorkGroupDetail | null>(null)
   const [imageSearchOpen, setImageSearchOpen] = useState(false)
@@ -217,7 +219,7 @@ export default function App() {
   const hasModal = !settingsOpen && Boolean(openedWork || imageSearchOpen || assistantOpen)
 
   const loadGeneration = useRef(0)
-  const load = useCallback(async () => {
+  const load = useCallback(async ({ initial = false } = {}) => {
     const generation = ++loadGeneration.current
     const failed: string[] = []
     const activeAuthorId = libraryMode === 'works' ? selectedId : null
@@ -238,13 +240,17 @@ export default function App() {
             ? current : nextAuthors[0]?.id ?? null
         ))
       }),
-      update('作品', api.workGroups(activeAuthorId ?? undefined), setWorks),
       update('任务', api.jobs(), setJobs),
       update('来源', api.sources(), setSources),
-      update('聚合候选', api.mergeSuggestions(), setSuggestions),
-      update('来源状态', api.socialStatus(), setSocialStatus),
-      update('资料库总览', api.dashboard(), setDashboard),
     ]
+    if (libraryMode !== 'stats') {
+      tasks.push(
+        update('作品', api.workGroups(activeAuthorId ?? undefined), setWorks),
+        update('聚合候选', api.mergeSuggestions(), setSuggestions),
+        update('来源状态', api.socialStatus(), setSocialStatus),
+        update('资料库总览', api.dashboard(), setDashboard),
+      )
+    }
     if (libraryMode === 'works' || libraryMode === 'workspace') {
       tasks.push(update('系列候选', api.seriesCandidates(activeAuthorId ?? undefined), setSeriesCandidates))
     }
@@ -253,6 +259,7 @@ export default function App() {
     }
     await Promise.all(tasks)
     if (loadGeneration.current === generation) {
+      if (!initial && libraryMode === 'stats') setSyncSeq(value => value + 1)
       setError(failed.length ? `${failed.join('、')}加载失败，请重试` : null)
     }
   }, [libraryMode, selectedId])
@@ -276,7 +283,7 @@ export default function App() {
     if (previousWorksScope.current !== worksScope) setWorks([])
     previousWorksScope.current = worksScope
   }, [worksScope])
-  useEffect(() => { void load() }, [load])
+  useEffect(() => { void load({ initial: true }) }, [load])
   useEffect(() => {
     const openLogin = () => { setAssistantOpen(false); setSettingsOpen(true) }
     window.addEventListener('mangafinder:login-required', openLogin)
@@ -315,9 +322,9 @@ export default function App() {
   }, [libraryMode, settingsOpen, viewMode, works.length])
   useEffect(() => {
     const url = new URL(window.location.href)
-    if (libraryMode === 'authors') url.searchParams.set('view', 'authors')
-    else if (libraryMode === 'works') url.searchParams.set('view', 'works')
-    else url.searchParams.delete('view')
+    if (libraryMode === 'workspace') url.searchParams.delete('view')
+    else url.searchParams.set('view', libraryMode)
+    if (libraryMode !== 'authors') url.searchParams.delete('radar')
     if (libraryMode === 'works' && selectedId !== null) url.searchParams.set('author', String(selectedId))
     else url.searchParams.delete('author')
     window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`)
@@ -607,7 +614,12 @@ export default function App() {
   const handleModeChange = useCallback((mode: LibraryMode) => {
     if (mode === 'workspace') showWorkspace()
     else if (mode === 'authors') openAuthorDirectory()
-    else showAllWorks()
+    else if (mode === 'stats') {
+      setSettingsOpen(false)
+      setSelectedId(null)
+      setLibraryMode('stats')
+      window.scrollTo({ top: 0 })
+    } else showAllWorks()
   }, [openAuthorDirectory, showAllWorks, showWorkspace])
 
   const handleAddAuthor = useCallback(
@@ -660,7 +672,7 @@ export default function App() {
         sources={sources}
         selectedId={settingsOpen ? -1 : selectedId}
         libraryMode={libraryMode}
-        todoCount={todoCount}
+        todoCount={libraryMode === 'stats' ? statsTodoCount : todoCount}
         busy={busy}
         onExpandedChange={setSidebarExpanded}
         onSelect={handleSidebarSelect}
@@ -680,6 +692,10 @@ export default function App() {
         </div>}
         {settingsOpen
           ? <Suspense fallback={<section className="settings-loading"><span className="spinner" /> 正在读取系统设置…</section>}><SystemSettings onClose={() => setSettingsOpen(false)} /></Suspense>
+          : libraryMode === 'stats'
+            ? <Suspense fallback={<section className="settings-loading"><span className="spinner" /> 正在加载统计…</section>}>
+                <Statistics refreshKey={syncSeq} onTodoCount={setStatsTodoCount} />
+              </Suspense>
           : libraryMode === 'workspace'
             ? <Workspace
                 tab={workspaceTab}

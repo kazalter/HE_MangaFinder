@@ -709,10 +709,10 @@ main { padding: 56px clamp(28px, 3.4vw, 52px) 70px; min-width: 0; }
 .library-brand-row > button, .sidebar-collapsed-content > button { width: 34px; height: 40px; display: grid; place-items: center; border: 0; border-radius: 3px; color: #d6ddd8; background: transparent; }
 .library-brand-row > button:hover, .sidebar-collapsed-content > button:hover { color: white; background: #2c4138; }
 .library-sidebar button:focus-visible, .library-sidebar input:focus-visible { outline: 2px solid #e27a53; outline-offset: 2px; }
-.library-tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin-top: 22px; border-radius: 3px; overflow: hidden; background: #31453d; }
-.library-tabs button { height: 40px; border: 0; color: #d4dcd7; background: transparent; font-size: 15px; font-weight: 700; }
+.library-tabs { display: grid; grid-template-columns: 1.25fr 1.15fr 1fr .8fr; margin-top: 22px; border-radius: 3px; overflow: hidden; background: #31453d; }
+.library-tabs button { min-width: 0; padding: 0 2px; white-space: nowrap; height: 40px; border: 0; color: #d4dcd7; background: transparent; font-size: 15px; font-weight: 700; }
 .library-tabs button.active { color: white; background: #c65d3d; }
-.library-tabs span { margin-left: 6px; color: inherit; opacity: .82; font-size: 12px; font-weight: 600; }
+.library-tabs span { margin-left: 0; color: inherit; opacity: .82; font-size: 12px; font-weight: 600; }
 .library-find-author { padding-top: 18px; }
 .library-filter-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .library-filter-reset { border: 0; border-radius: 2px; padding: 3px 7px; color: #f6e6cf; background: #365045; font-size: 12px; font-weight: 600; }

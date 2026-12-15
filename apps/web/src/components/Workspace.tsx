@@ -13,6 +13,7 @@ import {
   WarningCircle,
 } from '@phosphor-icons/react'
 import { api } from '../lib/api'
+import { failureLabels, sourceLabels } from '../lib/sourceLabels'
 import type {
   AgentStatus,
   CatalogEvent,
@@ -31,11 +32,6 @@ type LoadKey = 'discovery' | 'planned' | 'failures'
 
 const monthFormatter = new Intl.DateTimeFormat('zh-CN', { month: 'short' })
 const workspaceDateFormatter = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' })
-const sourceLabels: Record<string, string> = { wnacg: 'WNACG', nhentai: 'nHentai' }
-const failureLabels: Record<string, string> = {
-  timeout: '超时', proxy: '代理', forbidden: '访问受限', rate_limit: '限流',
-  connection: '连接 / 域名', unavailable: '来源不可用', parse: '页面解析', other: '其他',
-}
 
 function relativeTime(value: string | null): string {
   if (!value) return '尚无成功记录'

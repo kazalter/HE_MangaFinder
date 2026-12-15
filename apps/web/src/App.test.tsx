@@ -103,6 +103,21 @@ describe('catalog views', () => {
     workGroupsMock.mockResolvedValue(works)
   })
 
+  it('opens statistics by URL without downloading the work catalog', async () => {
+    window.history.replaceState(null, '', '/?view=stats')
+    try {
+      render(<App />)
+      expect(await screen.findByText('作品总数')).toBeInTheDocument()
+      expect(workGroupsMock).not.toHaveBeenCalled()
+      expect(screen.getByRole('button', { name: '统计' })).toHaveClass('active')
+      fireEvent.click(screen.getByRole('button', { name: '作品 2' }))
+      expect(await screen.findByText('作品甲')).toBeInTheDocument()
+      expect(window.location.search).toBe('?view=works')
+    } finally {
+      window.history.replaceState(null, '', '/')
+    }
+  })
+
   it('switches display mode, filters works, and groups by author', async () => {
     render(<App />)
     expect(await screen.findByText('作品甲')).toBeInTheDocument()

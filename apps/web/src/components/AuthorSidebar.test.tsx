@@ -81,7 +81,9 @@ describe('AuthorSidebar', () => {
   })
 
   it('persists the collapsed state and keeps parity across expanded and compact rails', () => {
-    renderSidebar({ todoCount: 2 })
+    const { props } = renderSidebar({ todoCount: 2 })
+    fireEvent.click(screen.getByRole('button', { name: '统计' }))
+    expect(props.onModeChange).toHaveBeenCalledWith('stats')
 
     fireEvent.click(screen.getByRole('button', { name: '收起资料库导航' }))
     expect(screen.getByLabelText('资料库导航')).toHaveClass('collapsed')
@@ -89,6 +91,9 @@ describe('AuthorSidebar', () => {
     expect(screen.getByRole('button', { name: '工作台' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '作品库' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '作者中心' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '统计' }))
+    expect(props.onModeChange).toHaveBeenCalledTimes(2)
+    expect(props.onModeChange).toHaveBeenLastCalledWith('stats')
 
     fireEvent.click(screen.getByRole('button', { name: '展开资料库导航' }))
     expect(screen.getByLabelText('资料库导航')).toHaveClass('expanded')
