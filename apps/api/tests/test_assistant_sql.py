@@ -25,11 +25,14 @@ class AssistantSQLTests(unittest.TestCase):
         schema = sql_reader.query(self.path, "")
         self.assertIn("works", dict(schema["rows"]))
         self.assertNotIn("media", dict(schema["rows"]))
-        result = sql_reader.query(self.path, """
+        result = sql_reader.query(
+            self.path,
+            """
             WITH numbered AS (SELECT id, row_number() OVER (ORDER BY id) AS n FROM works)
             SELECT title, n FROM numbered JOIN works USING(id)
             WHERE id IN (SELECT value FROM json_each('[1,2]')) ORDER BY n
-        """)
+        """,
+        )
         self.assertEqual(result["rows"], [["first", 1], ["second", 2]], result)
 
     def test_no_write_admin_fields_cross_db_or_multi_statement(self):
@@ -51,8 +54,10 @@ class AssistantSQLTests(unittest.TestCase):
                 result = sql_reader.query(self.path, sql)
                 self.assertTrue(result["error"], result)
                 self.assertFalse(result["rows"])
-        self.assertEqual(sql_reader.query(self.path, "SELECT title FROM works ORDER BY id")["rows"],
-                         [["first"], ["second"]])
+        self.assertEqual(
+            sql_reader.query(self.path, "SELECT title FROM works ORDER BY id")["rows"],
+            [["first"], ["second"]],
+        )
 
     def test_large_results_have_continuation_and_aggregation_is_complete(self):
         sql = """WITH RECURSIVE series(x) AS (
@@ -60,28 +65,39 @@ class AssistantSQLTests(unittest.TestCase):
         first = sql_reader.query(self.path, sql + "SELECT x FROM series ORDER BY x")
         self.assertTrue(first["has_more"])
         self.assertEqual(len(first["rows"]), 200)
-        tail = sql_reader.query(self.path, sql + "SELECT x FROM series ORDER BY x LIMIT 200 OFFSET 400")
+        tail = sql_reader.query(
+            self.path, sql + "SELECT x FROM series ORDER BY x LIMIT 200 OFFSET 400"
+        )
         self.assertFalse(tail["has_more"])
         self.assertEqual(tail["rows"][-1], [501])
-        self.assertEqual(sql_reader.query(self.path, sql + "SELECT COUNT(*) FROM series")["rows"], [[501]])
+        self.assertEqual(
+            sql_reader.query(self.path, sql + "SELECT COUNT(*) FROM series")["rows"], [[501]]
+        )
+
 
 class AssistantDialogueTests(unittest.IsolatedAsyncioTestCase):
     async def test_model_sql_then_answer(self):
         import json
         from types import SimpleNamespace
         from unittest.mock import patch
-        from app.modules.assistant import service, harness_client
+
+        from app.modules.assistant import harness_client, service
         from app.modules.assistant.repository import AssistantContext
         from app.modules.assistant.schemas import AssistantChatMessage
 
         with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / 'mf.db'
+            path = Path(folder) / "mf.db"
             db = sqlite3.connect(path)
             db.executescript("CREATE TABLE works (id INTEGER); INSERT INTO works VALUES(1),(2);")
             db.close()
-            settings = SimpleNamespace(agent_configured=True, agent_provider="deepseek",
-                agent_api_key="test", agent_model="test", agent_temperature=0.3)
-            outputs = iter([{"sql":"SELECT COUNT(*) FROM works"}, {"answer":"2"}])
+            settings = SimpleNamespace(
+                agent_configured=True,
+                agent_provider="deepseek",
+                agent_api_key="test",
+                agent_model="test",
+                agent_temperature=0.3,
+            )
+            outputs = iter([{"sql": "SELECT COUNT(*) FROM works"}, {"answer": "2"}])
 
             async def fake(settings, owner, messages, question, output):
                 if len(messages) > 2:
@@ -90,8 +106,12 @@ class AssistantDialogueTests(unittest.IsolatedAsyncioTestCase):
                 return output.model_validate(next(outputs))
 
             with patch.object(harness_client, "via_harness", fake):
-                result = await service.answer_question(settings,
+                result = await service.answer_question(
+                    settings,
                     [AssistantChatMessage(role="user", content="作品有多少？")],
-                    AssistantContext({}, [], {}, {}), 1, database_path=str(path))
+                    AssistantContext({}, [], {}, {}),
+                    1,
+                    database_path=str(path),
+                )
                 self.assertEqual(result.answer, "2")
                 self.assertIsNone(result.proposal)
