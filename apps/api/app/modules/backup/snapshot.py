@@ -32,6 +32,20 @@ def _digest(path: Path) -> dict[str, Any]:
     return {"size": path.stat().st_size, "sha256": digest.hexdigest()}
 
 
+def _has_known_repair_table(db: sqlite3.Connection) -> bool:
+    # Optional SQLite-only journal created at startup by repair_discovery_groups.
+    # Older databases have no journal. Recognize only the exact supported layout.
+    columns = db.execute("PRAGMA table_xinfo(discovery_link_repairs)")
+    return [(row[1], row[2], row[3], row[5], row[6]) for row in columns] == [
+        ("event_id", "INTEGER", 0, 1, 0),
+        ("work_id", "INTEGER", 1, 0, 0),
+        ("created_at", "TEXT", 1, 0, 0),
+        ("previous_group", "INTEGER", 0, 0, 0),
+        ("repaired_group", "INTEGER", 1, 0, 0),
+        ("through_operation", "INTEGER", 1, 0, 0),
+    ]
+
+
 def _read_db(path: Path, key_path: Path | None) -> dict[str, Any]:
     with sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True) as db:
         if db.execute("PRAGMA quick_check").fetchone() != ("ok",):
@@ -47,6 +61,8 @@ def _read_db(path: Path, key_path: Path | None) -> dict[str, Any]:
             for name in names
             if name not in Base.metadata.tables and not name.startswith("sqlite_")
         )
+        if "discovery_link_repairs" in extra and _has_known_repair_table(db):
+            extra.remove("discovery_link_repairs")
         for table in Base.metadata.sorted_tables:
             if table.name not in names:
                 missing.append(table.name)

@@ -81,3 +81,33 @@ def test_backup_with_incomplete_schema_requires_review(tmp_path):
     with pytest.raises(ValueError, match="隔离环境"):
         restore_snapshot(backup, tmp_path / "restored")
     assert json.loads((backup / "manifest.json").read_text())["format"] == result["format"]
+
+
+def test_restore_after_startup_preserves_repair_journal(tmp_path, monkeypatch):
+    from app.db import session as database
+
+    path = tmp_path / "started.db"
+    engine = create_engine(f"sqlite:///{path}")
+    database.configure_sqlite_engine(engine)
+    monkeypatch.setattr(database, "engine", engine)
+    database.init_db()
+    with engine.begin() as conn:
+        conn.exec_driver_sql(
+            "INSERT INTO discovery_link_repairs VALUES (42, 3, '2026-01-01', NULL, 5, 12)"
+        )
+    engine.dispose()
+    snapshot = tmp_path / "snapshot"
+    assert create_snapshot(path, None, snapshot)["compatibility"] == "current_schema"
+    destination = tmp_path / "restore"
+    restore_snapshot(snapshot, destination)
+    with sqlite3.connect(destination / "mangafinder.db") as restored:
+        row = restored.execute("SELECT * FROM discovery_link_repairs").fetchone()
+        assert row == (42, 3, "2026-01-01", None, 5, 12)
+        assert restored.execute("PRAGMA foreign_key_check").fetchall() == []
+
+    with sqlite3.connect(path) as db:
+        db.execute("ALTER TABLE discovery_link_repairs ADD COLUMN unsupported TEXT")
+        db.execute("CREATE TABLE future_schema (id INTEGER)")
+    result = create_snapshot(path, None, tmp_path / "changed")
+    assert result["compatibility"] == "review_required"
+    assert result["schema"]["extra_schema"] == ["discovery_link_repairs", "future_schema"]
