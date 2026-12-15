@@ -418,38 +418,36 @@ def _choose_scan_window(
     force_refresh: bool,
     requested_scan_mode: str | None,
     now: datetime,
-) -> tuple[str, int, int]:
+) -> tuple[str, list[int]]:
     recent_pages = min(coverage_cap, max(1, settings.catalog_recent_scan_overlap_pages))
     deep_budget = min(coverage_cap, max(1, settings.catalog_deep_scan_max_pages_per_run))
     deep_interval_runs = max(1, settings.catalog_deep_reconcile_interval_runs)
     deep_interval_delta = timedelta(hours=max(1, settings.catalog_deep_reconcile_interval_hours))
 
-    if state is None:
-        if requested_scan_mode == "recent":
-            return "recent", 1, recent_pages
-        return "deep", 1, deep_budget
+    deep_due = (
+        force_refresh
+        or state is None
+        or state.deep_cursor_page > 1
+        or not state.deep_completed_once
+        or (state.runs_since_deep_scan or 0) >= deep_interval_runs
+        or (
+            state.last_deep_scan_at is not None
+            and as_utc(state.last_deep_scan_at) + deep_interval_delta <= now
+        )
+    )
+    if requested_scan_mode == "recent" or (requested_scan_mode != "deep" and not deep_due):
+        return "recent", list(range(1, recent_pages + 1))
 
-    deep_due = False
-    if requested_scan_mode == "deep":
-        deep_due = True
-    elif requested_scan_mode == "recent":
-        deep_due = False
-    elif force_refresh or state.deep_cursor_page > 1 or not state.deep_completed_once:
-        deep_due = True
-    elif (state.runs_since_deep_scan or 0) >= deep_interval_runs:
-        deep_due = True
-    elif (
-        state.last_deep_scan_at is not None
-        and as_utc(state.last_deep_scan_at) + deep_interval_delta <= now
-    ):
-        deep_due = True
+    cursor = min(coverage_cap, max(1, state.deep_cursor_page if state else 1))
+    if deep_budget == 1:
+        # Replaying the previous page would leave a one-page budget stuck forever.
+        return "deep", [cursor]
 
-    if deep_due:
-        start_page = max(1, state.deep_cursor_page - 1) if state.deep_cursor_page > 1 else 1
-        start_page = min(start_page, coverage_cap)
-        end_budget_page = min(coverage_cap, start_page + deep_budget - 1)
-        return "deep", start_page, end_budget_page
-    return "recent", 1, recent_pages
+    # Reserve the front page, then overlap the previous batch only if at least
+    # one new page still fits. A failed fetch must not rewind a resumed cursor.
+    start = max(2, cursor - int(deep_budget >= 3))
+    end = min(coverage_cap, start + deep_budget - 2)
+    return "deep", [1, *range(start, end + 1)]
 
 
 async def _fetch_target_page(
@@ -595,7 +593,7 @@ async def run_incremental_provider_scan(
             state = None
 
         coverage_cap = max(1, provider.max_search_pages)
-        effective_mode, start_page, max_page_this_run = _choose_scan_window(
+        effective_mode, pages = _choose_scan_window(
             state,
             coverage_cap=coverage_cap,
             settings=settings,
@@ -608,10 +606,10 @@ async def run_incremental_provider_scan(
         target_matched = 0
         target_reached_end = False
         target_failed = False
-        page = start_page
         first_page_for_target = True
 
-        while page <= max_page_this_run:
+        while pages:
+            page = pages.pop(0)
             if not first_page_for_target and isinstance(provider, WnacgProvider):
                 await provider._sleep(0.25)
 
@@ -640,30 +638,26 @@ async def run_incremental_provider_scan(
 
             if active_target.identity_key != target.identity_key:
                 target = active_target
+                # A different identity cannot reuse the previous identity's cursor.
+                effective_mode, pages = _choose_scan_window(
+                    None,
+                    coverage_cap=coverage_cap,
+                    settings=settings,
+                    force_refresh=force_refresh,
+                    requested_scan_mode=requested_scan_mode,
+                    now=current_now,
+                )
+                scan_modes_seen.add(effective_mode)
                 if page != 1:
-                    page = 1
+                    first_page_for_target = False
                     continue
+                pages.pop(0)
 
-            # Handle total_pages shrinking below resumed cursor cleanly.
-            if total_pages < start_page and first_page_for_target and page > total_pages:
-                page = max(1, total_pages)
-                max_page_this_run = page
+            if page > total_pages and page > 1:
+                # The source shrank since the previous one-page checkpoint.
+                pages = [max(1, total_pages)]
                 first_page_for_target = False
-                try:
-                    page_works, total_pages, active_target = await _fetch_target_page(
-                        session,
-                        author,
-                        provider,
-                        target,
-                        all_names,
-                        settings,
-                        page,
-                        current_now,
-                    )
-                except Exception as exc:
-                    outcome.name_errors.append(f"{target.primary_query} p.{page}: {exc}")
-                    target_failed = True
-                    break
+                continue
 
             first_page_for_target = False
             outcome.pages_covered += 1
@@ -672,7 +666,10 @@ async def run_incremental_provider_scan(
                 if outcome.total_pages_hint is None
                 else max(outcome.total_pages_hint, total_pages)
             )
-            max_page_this_run = min(max_page_this_run, total_pages, coverage_cap)
+            if pages and pages[0] > total_pages > page:
+                pages = [total_pages]
+            else:
+                pages = [p for p in pages if p <= total_pages]
 
             page_unique: list[DiscoveredWork] = []
             page_excluded = 0
@@ -762,31 +759,23 @@ async def run_incremental_provider_scan(
                     session, author.id, provider.name, target, current_now
                 )
                 page_state.total_pages_hint = total_pages
-                page_state.last_recent_scan_at = current_now
+                if page == 1:
+                    page_state.last_recent_scan_at = current_now
                 page_state.updated_at = current_now
 
-                if page >= total_pages:
-                    target_reached_end = True
+                at_end = page >= total_pages
+                capped = page >= coverage_cap and not at_end
+                if at_end or capped:
+                    # Reaching the configured boundary finishes reconciliation,
+                    # but does not imply that the provider has no further pages.
                     page_state.deep_cursor_page = 1
                     page_state.deep_completed_once = True
                     page_state.last_deep_scan_at = current_now
                     page_state.runs_since_deep_scan = 0
                 elif effective_mode == "deep":
-                    if page >= coverage_cap:
-                        page_state.deep_cursor_page = 1
-                        page_state.runs_since_deep_scan = 0
-                        any_target_truncated = True
-                    elif page == max_page_this_run:
-                        page_state.deep_cursor_page = page + 1
-                        any_target_truncated = True
-                    else:
-                        page_state.deep_cursor_page = page + 1
-                else:
-                    if page == max_page_this_run:
-                        page_state.runs_since_deep_scan = (
-                            page_state.runs_since_deep_scan or 0
-                        ) + 1
-                        any_target_truncated = True
+                    page_state.deep_cursor_page = max(page_state.deep_cursor_page, page + 1)
+                elif not pages:
+                    page_state.runs_since_deep_scan = (page_state.runs_since_deep_scan or 0) + 1
 
                 session.commit()
             except Exception as exc:
@@ -801,9 +790,11 @@ async def run_incremental_provider_scan(
             record_metric("new_works", page_new)
             record_metric("updated_works", page_updated)
             record_metric("known_works", page_known)
-            if page >= total_pages:
+            if at_end:
+                target_reached_end = True
                 break
-            page += 1
+            if not pages:
+                any_target_truncated = True
 
         if not target_reached_end or target_failed:
             all_targets_reached_end = False

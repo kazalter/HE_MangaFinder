@@ -514,35 +514,35 @@ async def test_recent_overlap_resumable_deep_failure_recovery_and_commit_rollbac
             assert run1.reached_end is False
             assert run1.budget_truncated is True
 
-            # Run 2: resumes with 1-page overlap -> [2, 3].
+            # Run 2: reserves the front page and resumes at [1, 3].
             pages_requested.clear()
             await service.discover_author(author.id)
-            assert pages_requested == [2, 3]
+            assert pages_requested == [1, 3]
             session.refresh(state)
             assert state.deep_cursor_page == 4
 
-            # Run 3: resumes [3, 4], page 4 fails -> cursor stays 4 (NOT skipped!).
+            # Run 3: resumes [1, 4], page 4 fails -> cursor stays 4 (NOT skipped!).
             pages_requested.clear()
             fail_page_4[0] = True
             res3 = await service.discover_author(author.id)
-            assert pages_requested == [3, 4]
+            assert pages_requested == [1, 4]
             assert res3["status"] == "partial"
             session.refresh(state)
             assert state.deep_cursor_page == 4
             assert state.last_deep_scan_at is None
 
-            # Run 4: recovers, resumes [3, 4], cursor=5.
+            # Run 4: recovers, resumes [1, 4], cursor=5.
             fail_page_4[0] = False
             pages_requested.clear()
             await service.discover_author(author.id)
-            assert pages_requested == [3, 4]
+            assert pages_requested == [1, 4]
             session.refresh(state)
             assert state.deep_cursor_page == 5
 
-            # Run 5: resumes [4, 5] -> reaches end -> true reached_end=True!
+            # Run 5: resumes [1, 5] -> reaches end -> true reached_end=True!
             pages_requested.clear()
             await service.discover_author(author.id)
-            assert pages_requested == [4, 5]
+            assert pages_requested == [1, 5]
             session.refresh(state)
             assert state.deep_cursor_page == 1
             assert state.deep_completed_once is True
@@ -724,3 +724,46 @@ async def test_initial_and_reconfigured_scan_leave_sqlite_writer_free(tmp_path):
     finally:
         await provider.close()
         engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("budget", "expected"),
+    [
+        (3, [[1, 2, 3], [1, 3, 4], [1, 4, 5]]),
+        (1, [[1], [2], [3], [4], [5]]),
+    ],
+)
+async def test_deep_scan_finishes_at_configured_cap(monkeypatch, budget, expected):
+    from app.providers.wnacg import WnacgProvider
+
+    _patch_settings(monkeypatch, catalog_deep_scan_max_pages_per_run=budget)
+    calls = []
+
+    class Pages(WnacgProvider):
+        async def fetch_search_page(self, author_name, *, page=1, author_names=None):
+            calls.append(page)
+            item = DiscoveredWork(
+                external_id=str(page), title=f"Demo {page}", source_url=f"https://test/{page}"
+            )
+            return [item], 6
+
+    provider = Pages("UA", ["https://example.test"], max_search_pages=5, sleep=FakeClock().sleep)
+    try:
+        with _make_memory_session() as session:
+            author = Author(name="A")
+            session.add(author)
+            session.commit()
+            service = DiscoveryService(session, ProviderRegistry([provider]))
+            for batch in expected:
+                calls.clear()
+                await service.discover_author(author.id, trigger="scheduled")
+                assert calls == batch
+            state = session.scalar(select(ProviderScanState))
+            assert state.deep_completed_once and state.deep_cursor_page == 1
+            latest = session.scalar(select(ProviderScanRun).order_by(ProviderScanRun.id.desc()))
+            assert latest.budget_truncated and not latest.reached_end
+            calls.clear()
+            await service.discover_author(author.id, trigger="scheduled")
+            assert calls == [1, 2]
+    finally:
+        await provider.close()
