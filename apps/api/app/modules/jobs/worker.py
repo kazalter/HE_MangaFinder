@@ -248,6 +248,10 @@ class JobWorker:
                                 ),
                             )
                         final_payload = {**job.payload, **result}
+                        # Retry scheduling belongs to discovery, independently of
+                        # whether this queue item finished executing successfully.
+                        metrics.set_attr("discovery_status", result.get("status", "unknown"))
+                        metrics.set_attr("skipped_providers", result.get("skipped_providers", []))
                         enqueue_agent_after_discovery = (
                             self.settings.agent_review_after_discovery
                             and self.settings.agent_configured

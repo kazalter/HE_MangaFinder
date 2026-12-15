@@ -2,6 +2,7 @@ from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from pydantic import PositiveFloat
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -42,6 +43,7 @@ class Settings(BaseSettings):
     )
     wnacg_cookie: str = ""
     wnacg_max_search_pages: int = 5
+    wnacg_search_timeout_seconds: PositiveFloat = 30.0
     nhentai_enabled: bool = True
     nhentai_base_url: str = "https://nhentai.net"
     nhentai_proxy_url: str = ""

@@ -311,3 +311,30 @@ def test_parse_search_ignores_mirror_host_differences() -> None:
     assert first[0].source_url == second[0].source_url
     assert first[0].raw_metadata == second[0].raw_metadata
     assert "mirror_url" not in first[0].raw_metadata
+
+
+async def test_search_deadline_includes_fallback_and_cancels_slow_request():
+    calls = []
+    cancelled = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host)
+        if len(calls) == 1:
+            return httpx.Response(503)
+        try:
+            await asyncio.sleep(5)
+        finally:
+            cancelled.set()
+        return httpx.Response(200)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = WnacgProvider(
+            "Test",
+            ["https://a.test", "https://b.test", "https://c.test"],
+            client=client,
+            search_timeout_seconds=0.05,
+        )
+        with pytest.raises(ProviderError, match="请求超时"):
+            await provider.fetch_search_page("example")
+        assert calls == ["a.test", "b.test"]
+        assert cancelled.is_set()

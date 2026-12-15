@@ -31,6 +31,7 @@ def build_registry(settings: Settings) -> ProviderRegistry:
             base_urls=settings.wnacg_base_url_list,
             cookie=settings.wnacg_cookie,
             max_search_pages=settings.wnacg_max_search_pages,
+            search_timeout_seconds=settings.wnacg_search_timeout_seconds,
         ),
     ]
     if settings.nhentai_enabled:

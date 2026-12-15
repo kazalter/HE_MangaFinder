@@ -83,6 +83,7 @@ class WnacgProvider:
         max_search_pages: int = 5,
         client: httpx.AsyncClient | None = None,
         sleep: Sleep = asyncio.sleep,
+        search_timeout_seconds: float = 30.0,
     ) -> None:
         if not base_urls:
             raise ValueError("WNACG 至少需要一个候选域名")
@@ -92,6 +93,7 @@ class WnacgProvider:
         self._max_search_pages = max(1, min(max_search_pages, 20))
         self._owns_client = client is None
         self._sleep = sleep
+        self._search_timeout_seconds = search_timeout_seconds
         headers = {
             "User-Agent": user_agent,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -145,7 +147,16 @@ class WnacgProvider:
         if page > 1:
             path = "/search/index.php"
             params["p"] = str(page)
-        response, base_url = await self._request_site(path, params=params)
+        # One deadline across all mirrors for this page. Gallery downloads use
+        # their own timeouts, and caller cancellation must still propagate.
+        try:
+            async with asyncio.timeout(self._search_timeout_seconds):
+                response, base_url = await self._request_site(path, params=params)
+        except TimeoutError as exc:
+            record_metric("search_page_timeouts")
+            raise ProviderError(
+                f"WNACG 搜索页请求超时（含候选域名切换，{self._search_timeout_seconds:g} 秒）"
+            ) from exc
         page_works, page_count = self.parse_search(response.text, base_url)
         all_names = author_names or {author_name}
         verified = [
