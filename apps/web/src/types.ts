@@ -243,7 +243,20 @@ export interface FailedDownload {
   group_id: number | null
 }
 
-export interface PlannedRelease {
+interface ReleaseEvidence {
+  new_announcement?: boolean
+  sale_url?: string | null
+  sale_posted_at?: string | null
+  cover_url?: string | null
+  cover_kind?: string | null
+  source_url?: string | null
+  related_group_id?: number | null
+  assessment?: string | null
+}
+
+export interface PlannedRelease extends ReleaseEvidence {
+  release_date?: string | null
+  signal_count?: number
   id: number
   author_id: number
   author_name: string
@@ -310,7 +323,7 @@ export interface SocialPost {
   last_availability_checked_at: string | null
 }
 
-export interface ReleaseSignal {
+export interface ReleaseSignal extends ReleaseEvidence {
   id: number
   author_id: number
   author_name: string
@@ -504,6 +517,10 @@ export interface DashboardData {
 }
 
 export interface CatalogEvent {
+  assessment?: string | null
+  uploaded_at?: string | null
+  source_url?: string | null
+  related_group_id?: number | null
   id: number
   author_id: number
   author_name: string

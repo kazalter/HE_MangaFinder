@@ -8,13 +8,37 @@ from app.core.time import as_utc
 from app.db.models import ActivityItem, SocialAccount, SocialPost
 from app.modules.social.repository import SocialRepository
 
-RELEASE_WORDS = ("新刊", "新作", "新しい本", "入稿", "脱稿", "予約開始", "販売開始")
+RELEASE_WORDS = (
+    "新刊",
+    "配信が開始",
+    "配信開始",
+    "発売",
+    "サンプルを公開",
+    "表紙公開",
+    "新作",
+    "新しい本",
+    "入稿",
+    "脱稿",
+    "予約開始",
+    "販売開始",
+)
 EVENT_WORDS = ("コミケ", "コミティア", "イベント", "サークル参加", "スペース", "ブース")
 SALES_WORDS = ("通販", "予約", "販売", "頒布", "委託", "再販", "在庫", "完売")
 PROGRESS_WORDS = ("原稿", "作業中", "進捗", "線画", "彩色", "制作中", "描いて")
 ART_WORDS = ("イラスト", "落書き", "らくがき", "色紙", "描きました", "絵です")
 COLLAB_WORDS = ("コラボ", "合作", "ゲスト", "寄稿", "担当しました", "お仕事")
-NOTICE_WORDS = ("延期", "中止", "欠席", "変更", "訂正", "お知らせ", "休止")
+NOTICE_WORDS = (
+    "辞退",
+    "リンクURLミス",
+    "締切",
+    "延期",
+    "中止",
+    "欠席",
+    "変更",
+    "訂正",
+    "お知らせ",
+    "休止",
+)
 PERSONAL_WORDS = ("おはよう", "おやすみ", "体調", "旅行", "ごはん", "誕生日", "日記")
 EVENT_RE = re.compile(r"(?<![A-Za-z0-9])C\d{2,3}(?![A-Za-z0-9])", re.I)
 

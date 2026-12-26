@@ -82,6 +82,7 @@ class JobRepository:
         return job
 
     def enqueue_download(self, work_id: int, provider: str, chapter_id: str) -> Job:
+        lock_catalog_write(self.session)
         active = self.session.scalars(
             select(Job).where(
                 Job.kind == DOWNLOAD_CHAPTER,
@@ -89,7 +90,7 @@ class JobRepository:
             )
         )
         payload = {"work_id": work_id, "provider": provider, "chapter_id": chapter_id}
-        existing = next((job for job in active if job.payload == payload), None)
+        existing = next((job for job in active if payload.items() <= job.payload.items()), None)
         if existing:
             return existing
         job = Job(kind=DOWNLOAD_CHAPTER, payload=payload)
@@ -124,11 +125,7 @@ class JobRepository:
             .limit(1)
         )
         if active:
-            if (
-                force
-                and active.status == JobStatus.PENDING
-                and not active.payload.get("force")
-            ):
+            if force and active.status == JobStatus.PENDING and not active.payload.get("force"):
                 active.payload = {**active.payload, "force": True}
                 self.session.flush()
             return active

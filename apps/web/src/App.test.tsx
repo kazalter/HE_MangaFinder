@@ -66,6 +66,7 @@ vi.mock('./lib/api', () => ({
     }),
     socialRadar: vi.fn().mockResolvedValue([]),
     plannedMatches: vi.fn().mockResolvedValue([]),
+    releaseCards: vi.fn().mockResolvedValue([]),
     failedDownloads: vi.fn().mockResolvedValue({ items: [], has_more: false }),
     dashboard: vi.fn().mockResolvedValue({
       period_days: 30,

@@ -36,7 +36,11 @@ Content & grounding rules:
 - For a quote post, the quoted_text belongs to another account: describe it as the creator
   quoting/commenting on that content, never as the creator's own work and never call it a repost.
 - Prioritize recent releases, event participation, sales/preorders, schedule notices, and concrete
-  creation progress; do not omit the latest posts in the period. Give chatter low priority.
+  creation progress. Merge repeated announcements about the same work. Keep only changes:
+  what changed, exact title, date, venue or deadline, and what the reader can do.
+  Exclude banter, isolated artwork, duplicate sales links and merchandise. Never infer a new
+  book from a character name, quote, sample, reprint or store promotion. Distinguish event
+  withdrawal from cancellation of a work. Use the original post text over uncertain OCR.
 - If digest_scope is "daily_brief", summarize all meaningful updates from the supplied period
   concisely within max_highlights items.
 - Every highlight must cite one or more supplied integer post_ids. Never invent an ID, title, date,
@@ -113,7 +117,7 @@ TRANSLATION_HINTS: tuple[tuple[str, str], ...] = (
     ("欠席", "缺席"),
     ("中止", "取消"),
 )
-DIGEST_LOCALIZATION_VERSION = "zh-cn-2026-11-25.1"
+DIGEST_LOCALIZATION_VERSION = "zh-cn-2026-12-26.1"
 
 CATEGORY_LABELS_ZH: dict[str, str] = {
     "schedule_notice": "日程变动",
@@ -193,9 +197,7 @@ def needs_chinese_rewrite(text: str, *, ignore_terms: tuple[str, ...] = ()) -> b
     return kana_count >= 6 or (kana_count / max(1, kana_count + han_count)) >= 0.25
 
 
-def verdict_needs_chinese_rewrite(
-    verdict: ActivityDigestVerdict, *, author_name: str = ""
-) -> bool:
+def verdict_needs_chinese_rewrite(verdict: ActivityDigestVerdict, *, author_name: str = "") -> bool:
     ignore = (author_name,) if author_name else ()
     if needs_chinese_rewrite(verdict.summary, ignore_terms=ignore):
         return True
@@ -456,6 +458,7 @@ class DigestService:
         period_start: datetime,
         period_end: datetime,
         *,
+        post_ids: set[int] | None = None,
         max_items: int = 3,
         min_importance: str = "normal",
     ) -> ActivityDigestVerdict | None:
@@ -467,7 +470,7 @@ class DigestService:
         posts = [
             post
             for post in self.repository.recent_posts_for_author(author_id, start_utc, end_utc)
-            if as_utc(post.posted_at) > start_utc
+            if as_utc(post.posted_at) > start_utc and (post_ids is None or post.id in post_ids)
         ]
         if not posts:
             return None
@@ -511,7 +514,9 @@ class DigestService:
     def _ground(verdict: ActivityDigestVerdict, allowed_ids: set[int]) -> ActivityDigestVerdict:
         highlights = []
         for item in verdict.highlights:
-            item.post_ids = list(dict.fromkeys(i for i in item.post_ids if i in allowed_ids))
+            if not set(item.post_ids).issubset(allowed_ids):
+                continue
+            item.post_ids = list(dict.fromkeys(item.post_ids))
             if item.post_ids:
                 highlights.append(item)
         verdict.highlights = highlights

@@ -24,6 +24,7 @@ import type {
   SeriesCandidate,
   WorkGroup,
 } from '../types'
+import { DiscoveryCover } from './DiscoveryCover'
 import { MergeReview } from './MergeReview'
 import { OperationHistory } from './OperationHistory'
 
@@ -89,6 +90,8 @@ export const Workspace = memo(function Workspace({
   onChanged,
 }: Props) {
   const [events, setEvents] = useState<CatalogEvent[]>([])
+  const [history, setHistory] = useState(false)
+  const [cards, setCards] = useState<PlannedRelease[] | null>([])
   const [planned, setPlanned] = useState<PlannedRelease[]>([])
   const [failures, setFailures] = useState<FailedDownload[]>([])
   const [moreFailures, setMoreFailures] = useState(false)
@@ -107,13 +110,16 @@ export const Workspace = memo(function Workspace({
     const current = ++generation.current
     setLoadingQueue(true)
     const results = await Promise.allSettled([
-      api.discoveryInbox(),
+      api.discoveryInbox(history ? 'all' : 'unread'),
       api.plannedMatches(),
       api.failedDownloads(),
+      api.releaseCards(),
     ] as const)
     if (current !== generation.current) return
     const errors: LoadKey[] = []
-    const [discoveryRes, plannedRes, failuresRes] = results
+    const [discoveryRes, plannedRes, failuresRes, cardsRes] = results
+    setCards(cardsRes.status === 'fulfilled' ? [...cardsRes.value].sort((a, b) =>
+      Number(!!b.new_announcement) - Number(!!a.new_announcement)) : null)
     if (discoveryRes.status === 'fulfilled') {
       setEvents(discoveryRes.value)
       setOffset(discoveryRes.value.length)
@@ -130,7 +136,7 @@ export const Workspace = memo(function Workspace({
       setFailures([]); setMoreFailures(false); errors.push('failures')
     }
     setSelected([]); setFailedKeys(errors); setLoadingQueue(false)
-  }, [])
+  }, [history])
 
   useEffect(() => {
     void loadQueue()
@@ -158,7 +164,9 @@ export const Workspace = memo(function Workspace({
   async function loadMoreEvents() {
     setLocalBusy(true); setNotice('')
     try {
-      const next = await api.discoveryInbox('unread', offset)
+      const current = generation.current
+      const next = await api.discoveryInbox(history ? 'all' : 'unread', offset)
+      if (generation.current !== current) return
       setEvents((current) => [...current, ...next.filter((item) => !current.some((old) => old.id === item.id))])
       setOffset((current) => current + next.length)
       setHasMoreEvents(next.length === 100)
@@ -208,13 +216,13 @@ export const Workspace = memo(function Workspace({
   const workById = useMemo(() => new Map(works.map((work) => [work.id, work])), [works])
   const allSelected = events.length > 0 && events.every((item) => selectedSet.has(item.id))
 
-  const discoveryCount = failedKeys.includes('discovery') ? (summary?.unread_discoveries ?? 0) : events.length
+  const discoveryCount = history || failedKeys.includes('discovery') ? (summary?.unread_discoveries ?? 0) : events.length
   const mergeCount = suggestions.length + seriesCandidates.length
   const signalAndPlannedCount = (summary?.pending_signals ?? 0) + planned.length
   const failureCount = failures.length + (summary?.failed_provider_scans ?? 0)
 
   const tabs: Array<{ id: WorkspaceTab; label: string; count?: string }> = [
-    { id: 'discovery', label: '新发现收件箱', count: failedKeys.includes('discovery') ? '—' : `${events.length}${hasMoreEvents ? '+' : ''}` },
+    { id: 'discovery', label: '新发现收件箱', count: failedKeys.includes('discovery') ? '—' : String(discoveryCount) },
     { id: 'merges', label: '聚合审核', count: String(mergeCount) },
     { id: 'planned', label: '待发布与情报', count: failedKeys.includes('planned') ? '—' : String(planned.length + upcoming.length) },
     { id: 'failures', label: '异常与健康', count: failedKeys.includes('failures') ? '—' : String(failureCount) },
@@ -282,11 +290,42 @@ export const Workspace = memo(function Workspace({
 
           {tab === 'discovery' && (
             <section className="workspace-tab-body" aria-label="新发现收件箱">
+              <header className="workspace-subhead">
+                <div><h3>作者新作与线索</h3><p>按作品汇集原帖。首图可能是宣传图，待排重的作品请对照馆藏。</p></div>
+              </header>
+              {cards === null && <p role="alert">暂时无法读取作者情报，请刷新重试。</p>}
+              <div className="release-shelf">
+                {cards?.length === 0 && <p>还没有可核对的作品预告。</p>}
+                {cards?.map(item => {
+                  const target = item.linked_group_id ?? item.related_group_id ?? item.suggested_group_id
+                  const phase: Record<string, string> = { announced: '预告', linked: '已关联', discovered: '待匹配', cancelled: '已取消', released: '已发布' }
+                  return <article key={item.id}>
+                    <div className="release-art"><DiscoveryCover url={item.cover_url} label={item.cover_kind} /></div>
+                    <div>
+                      <small>{item.author_name} · {item.sale_url ? '已发布' : phase[item.status] ?? item.status}</small>
+                      <h3>{item.title}</h3>
+                      <p>{item.assessment} · {item.signal_count ?? 0} 条情报</p>
+                      <p>{item.release_date ? '计划 ' + formatDate(item.release_date) : '更新 ' + formatDate(item.updated_at)}</p>
+                      <div className="discovery-links">
+                        {item.cover_kind && <small>{item.cover_kind}</small>}
+                        {item.source_url && <a href={item.source_url} target="_blank" rel="noreferrer">原帖 ↗</a>}
+                        {item.sale_url && item.sale_posted_at && <a href={item.sale_url} target="_blank" rel="noreferrer">发售公告 · {formatDate(item.sale_posted_at)} ↗</a>}
+                        {target && <button onClick={() => onOpenWork(target)}>{item.linked_group_id ? '查看馆藏' : '核对同名作品'}</button>}
+                        <button onClick={() => onOpenAuthorCenter(item.author_id, true)}>查看情报</button>
+                      </div>
+                    </div>
+                  </article>
+                })}
+              </div>
+              <header className="workspace-subhead with-border">
+                <div><h3>{history ? '发现历史' : '未读发现'}</h3><p>近期指入库前 30 天内上传，上传时间不能证明首发。</p></div>
+                <button className="text-link-btn" disabled={busy || loadingQueue} onClick={() => setHistory(!history)}>{history ? '只看未读' : '查看发现历史'}</button>
+              </header>
               {failedKeys.includes('discovery') ? (
                 <p className="workspace-error">新发现加载失败，请刷新重试。</p>
               ) : (
                 <>
-                  {events.length > 0 && (
+                  {!history && events.length > 0 && (
                     <div className="todo-bulk">
                       <label>
                         <input
@@ -305,34 +344,36 @@ export const Workspace = memo(function Workspace({
                   <div className="discovery-inbox-list">
                     {events.map((event) => (
                       <article key={event.id}>
-                        <input
+                        {history ? <span /> : <input
                           type="checkbox"
                           aria-label={`选择 ${event.title}`}
                           checked={selectedSet.has(event.id)}
                           onChange={(e) => setSelected((old) => (
                             e.target.checked ? [...old, event.id] : old.filter((id) => id !== event.id)
                           ))}
-                        />
+                        />}
                         <button
                           className="inbox-cover"
                           disabled={!event.group_id}
                           onClick={() => event.group_id && onOpenWork(event.group_id)}
                           aria-label={`打开《${event.title}》`}
                         >
-                          {event.cover_url
-                            ? <img src={event.cover_url} alt="" loading="lazy" decoding="async" width={48} height={62} />
-                            : <Books size={24} />}
+                          <DiscoveryCover url={event.cover_url} />
                         </button>
                         <div className="inbox-copy">
-                          <span>{event.event_type === 'work_discovered' ? '新作品' : '新版本'} · {sourceLabels[event.provider] ?? event.provider}</span>
+                          <span>{event.assessment ?? (event.event_type === 'work_discovered' ? '首次收录' : '新版本')} · {sourceLabels[event.provider] ?? event.provider}</span>
                           <h3>{event.title}</h3>
-                          <small>{event.author_name} · {formatDate(event.created_at)}</small>
+                          <small>{event.author_name} · 入库 {formatDate(event.created_at)}{event.uploaded_at && ' · 上传 ' + formatDate(event.uploaded_at)}</small>
+                          <div className="discovery-links">
+                            {event.source_url && <a href={event.source_url} target="_blank" rel="noreferrer">查看来源 ↗</a>}
+                            {event.related_group_id && <button onClick={() => onOpenWork(event.related_group_id!)}>核对同名作品</button>}
+                          </div>
                         </div>
-                        <div className="inbox-actions">
+                        {!history && <div className="inbox-actions">
                           <button disabled={busy} onClick={() => void act(() => api.updateDiscoveryEvent(event.id, 'interested'), '已标记感兴趣')} aria-label="感兴趣"><Heart size={16} />感兴趣</button>
                           <button disabled={busy} onClick={() => void act(() => api.updateDiscoveryEvent(event.id, 'read'), '已标记已读')} aria-label="标为已读"><Check size={16} />已读</button>
                           <button className="quiet" disabled={busy} onClick={() => void act(() => api.updateDiscoveryEvent(event.id, 'ignored'), '已忽略')}>忽略</button>
-                        </div>
+                        </div>}
                       </article>
                     ))}
                     {!events.length && !loadingQueue && (

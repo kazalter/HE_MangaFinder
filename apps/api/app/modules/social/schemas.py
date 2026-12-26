@@ -140,7 +140,18 @@ class AuthorDigestRead(BaseModel):
     updated_at: datetime
 
 
-class ReleaseSignalRead(BaseModel):
+class ReleaseEvidence(BaseModel):
+    new_announcement: bool = False
+    sale_url: str | None = None
+    sale_posted_at: datetime | None = None
+    assessment: str | None = None
+    cover_url: str | None = None
+    cover_kind: str | None = None
+    source_url: str | None = None
+    related_group_id: int | None = None
+
+
+class ReleaseSignalRead(ReleaseEvidence):
     id: int
     author_id: int
     author_name: str
@@ -164,7 +175,7 @@ class ReleaseSignalRead(BaseModel):
     posts: list[SocialPostRead]
 
 
-class PlannedReleaseRead(BaseModel):
+class PlannedReleaseRead(ReleaseEvidence):
     id: int
     author_id: int
     author_name: str

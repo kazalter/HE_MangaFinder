@@ -74,7 +74,6 @@ class DiscoveryRepository:
                 CatalogEvent.author_id == author_id,
                 CatalogEvent.provider == provider,
                 CatalogEvent.external_id == external_id,
-                CatalogEvent.event_type == event_type,
             )
         )
         if existing:

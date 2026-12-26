@@ -9,6 +9,7 @@ from app.core.config import get_settings
 from app.db.models import Job, Work, WorkGroupMember
 from app.db.session import get_session
 from app.modules.catalog.downloads import safe_download_path
+from app.modules.jobs.download_state import download_states
 from app.modules.jobs.repository import JobRepository
 from app.modules.jobs.schemas import JobRead
 
@@ -27,6 +28,17 @@ def list_jobs(
         JobRead.model_validate(job)
         for job in JobRepository(session).list_recent(limit, include_internal=include_internal)
     ]
+
+
+@router.get("/download-states")
+def completion_states(
+    session: SessionDep,
+    group_ids: Annotated[str, Query(max_length=4096, pattern=r"^[0-9]+(,[0-9]+)*$")],
+) -> dict[int, dict]:
+    groups = group_ids.split(",")
+    if len(groups) > 200 or any(len(g) > 18 for g in groups):
+        raise HTTPException(status_code=422, detail="作品组参数无效")
+    return download_states(session, get_settings(), [int(g) for g in groups])
 
 
 @router.get("/failed-downloads")

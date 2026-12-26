@@ -11,17 +11,13 @@ from app.db.models import (
     ActivityItem,
     Author,
     DailyDigestDelivery,
-    ReleaseSignal,
-    ReleaseSignalPost,
-    SocialAccount,
-    SocialPost,
     SocialPostProcessing,
 )
+from app.modules.social.briefing import changes
 from app.modules.social.digest import (
     DigestService,
     format_fallback_highlight,
     localize_known_terms,
-    needs_chinese_rewrite,
 )
 
 IMPORTANCE_RANK = {"low": 0, "normal": 1, "high": 2, "critical": 3}
@@ -89,7 +85,7 @@ class DailyDigestService:
         previous = self.session.scalar(
             select(DailyDigestDelivery)
             .where(
-                DailyDigestDelivery.local_date != local_date,
+                DailyDigestDelivery.local_date < local_date,
                 DailyDigestDelivery.status.in_(["delivered", "skipped"]),
             )
             .order_by(DailyDigestDelivery.period_end.desc())
@@ -106,66 +102,46 @@ class DailyDigestService:
             )
             period_start = period_end - timedelta(days=lookback_days)
 
-        author_activities = self._recent_activities(period_start, period_end)
+        minimum = IMPORTANCE_RANK.get(self.settings.social_daily_digest_min_importance, 1)
+        allowed = [level for level, rank in IMPORTANCE_RANK.items() if rank >= minimum]
         sections: list[tuple[int, str, list[str]]] = []
         digest_service = DigestService(self.session, self.settings)
-        for author_id, activities in author_activities.items():
-            digest = await digest_service.refresh(author_id, now=period_end)
-            # A digest is derived, retryable state. Release its write transaction
-            # before the next author causes an external model request.
-            self.session.commit()
-            if not digest:
-                continue
+        for author_id, updates in changes(self.session, period_start, period_end, allowed).items():
             author = self.session.get(Author, author_id)
-            author_name = author.name if author else "已删除作者"
-            recent_post_ids = self._recent_post_ids(author_id, period_start, period_end)
-            notified_post_ids = self._notified_post_ids(author_id, period_start, period_end)
-            minimum = IMPORTANCE_RANK.get(self.settings.social_daily_digest_min_importance, 1)
-            highlights = self._select_highlights(
-                digest.highlights,
-                recent_post_ids=recent_post_ids,
-                notified_post_ids=notified_post_ids,
-                minimum=minimum,
-            )
-            ignore_terms = (author_name,) if author else ()
-            needs_period_summary = self.settings.social_agent_configured and (
-                not highlights
-                or digest.generated_by != "agent"
-                or any(
-                    needs_chinese_rewrite(text, ignore_terms=ignore_terms) for text in highlights
-                )
-            )
-            if needs_period_summary:
-                period_verdict = await digest_service.summarize_period(
+            if not author:
+                continue
+            updates = updates[: self.settings.social_daily_digest_max_items_per_author]
+            # Keep rolling summaries for the author page, never mix their
+            # multi-day claims into today's briefing.
+            await digest_service.refresh(author_id, now=period_end)
+            self.session.commit()
+            translate = {
+                u.post.id
+                for u in updates
+                if u.fact.startswith(("【进度】", "【样张】")) and "《" not in u.fact
+            }
+            translations = {}
+            if translate and self.settings.social_agent_configured:
+                verdict = await digest_service.summarize_period(
                     author_id,
                     period_start,
                     period_end,
-                    max_items=self.settings.social_daily_digest_max_items_per_author,
+                    post_ids=translate,
+                    max_items=len(translate),
                     min_importance=self.settings.social_daily_digest_min_importance,
                 )
-                if period_verdict is not None:
-                    raw_items = [item.model_dump(mode="json") for item in period_verdict.highlights]
-                    period_highlights = self._select_highlights(
-                        raw_items,
-                        recent_post_ids=recent_post_ids,
-                        notified_post_ids=notified_post_ids,
-                        minimum=minimum,
-                    )
-                    if not period_highlights:
-                        # Activities already met minimum importance by rule; prefer an LLM
-                        # summary of those posts over raw Japanese rule fallback.
-                        period_highlights = self._select_highlights(
-                            raw_items,
-                            recent_post_ids=recent_post_ids,
-                            notified_post_ids=notified_post_ids,
-                            minimum=0,
-                        )
-                    if period_highlights:
-                        highlights = period_highlights
-            if not highlights:
-                highlights = self._activity_fallback(activities)
+                if verdict:
+                    for item in verdict.highlights:
+                        if len(item.post_ids) != 1 or item.post_ids[0] not in translate:
+                            continue
+                        if (
+                            item.category in {"release", "creation_progress"}
+                            and item.factuality == "fact"
+                        ):
+                            translations[item.post_ids[0]] = localize_known_terms(item.text)[:130]
+            highlights = [u.line(self.timezone, translations.get(u.post.id)) for u in updates]
             if highlights:
-                sections.append((author_id, author_name, highlights))
+                sections.append((author_id, author.name, highlights))
             if len(sections) >= self.settings.social_daily_digest_max_authors:
                 break
 
@@ -233,84 +209,6 @@ class DailyDigestService:
             "created": True,
         }
 
-    def _recent_activities(
-        self, period_start: datetime, period_end: datetime
-    ) -> dict[int, list[ActivityItem]]:
-        minimum = IMPORTANCE_RANK.get(self.settings.social_daily_digest_min_importance, 1)
-        allowed = [value for value, rank in IMPORTANCE_RANK.items() if rank >= minimum]
-        rows = list(
-            self.session.scalars(
-                select(ActivityItem)
-                .where(
-                    ActivityItem.ended_at > period_start,
-                    ActivityItem.ended_at <= period_end,
-                    ActivityItem.importance.in_(allowed),
-                )
-                .order_by(ActivityItem.ended_at.desc(), ActivityItem.id.desc())
-            )
-        )
-        grouped: dict[int, list[ActivityItem]] = {}
-        for item in rows:
-            grouped.setdefault(item.author_id, []).append(item)
-        return grouped
-
-    def _recent_post_ids(
-        self, author_id: int, period_start: datetime, period_end: datetime
-    ) -> set[int]:
-        return set(
-            self.session.scalars(
-                select(SocialPost.id)
-                .join(SocialAccount, SocialAccount.id == SocialPost.account_id)
-                .where(
-                    SocialAccount.author_id == author_id,
-                    SocialPost.post_type != "retweet",
-                    SocialPost.posted_at > period_start,
-                    SocialPost.posted_at <= period_end,
-                )
-            )
-        )
-
-    def _notified_post_ids(
-        self, author_id: int, period_start: datetime, period_end: datetime
-    ) -> set[int]:
-        return set(
-            self.session.scalars(
-                select(ReleaseSignalPost.post_id)
-                .join(ReleaseSignal, ReleaseSignal.id == ReleaseSignalPost.signal_id)
-                .where(
-                    ReleaseSignal.author_id == author_id,
-                    ReleaseSignal.notified_at.is_not(None),
-                    ReleaseSignal.notified_at > period_start,
-                    ReleaseSignal.notified_at <= period_end,
-                )
-            )
-        )
-
-    def _select_highlights(
-        self,
-        raw_highlights: list[dict[str, object]],
-        *,
-        recent_post_ids: set[int],
-        notified_post_ids: set[int],
-        minimum: int,
-    ) -> list[str]:
-        highlights: list[str] = []
-        for item in raw_highlights:
-            post_ids = {int(value) for value in item.get("post_ids", [])}
-            if not post_ids.intersection(recent_post_ids):
-                continue
-            if IMPORTANCE_RANK.get(str(item.get("importance")), 1) < minimum:
-                continue
-            text = localize_known_terms(str(item.get("text", "")).strip())
-            if not text:
-                continue
-            if post_ids.intersection(notified_post_ids):
-                text = f"{text.rstrip('。')}（已即时通知）"
-            highlights.append(text)
-            if len(highlights) >= self.settings.social_daily_digest_max_items_per_author:
-                break
-        return highlights
-
     def _activity_fallback(self, activities: list[ActivityItem]) -> list[str]:
         result: list[str] = []
         for item in activities:
@@ -323,7 +221,7 @@ class DailyDigestService:
         return result
 
     def _message(self, local_date: str, sections: list[tuple[int, str, list[str]]]) -> str:
-        lines = ["【MangaFinder · 作者近况日报】", f"日期：{local_date}"]
+        lines = ["【MangaFinder · 作者近况日报】", f"日期：{local_date} · 仅列新增变化"]
         item_count = 0
         included_authors = 0
         truncated = False

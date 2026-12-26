@@ -2,10 +2,13 @@ from dataclasses import asdict
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
+from app.db.models import WorkGroupMember, WorkSource
 from app.db.session import get_session
+from app.modules.catalog.operation_history import lock_catalog_write
 from app.modules.catalog.repository import CatalogRepository
 from app.modules.catalog.schemas import (
     ChapterRead,
@@ -14,6 +17,7 @@ from app.modules.catalog.schemas import (
     WorkSourceRead,
 )
 from app.modules.integrations.he_manager import check_library
+from app.modules.jobs.download_state import download_states
 from app.modules.jobs.repository import JobRepository
 from app.modules.jobs.schemas import JobRead
 from app.modules.media.urls import work_cover_url
@@ -96,6 +100,40 @@ async def download_chapter(
         raise HTTPException(
             status_code=409, detail="HE Manager 检查发现已有作品或检查未完成，请确认后再下载"
         )
+    if payload.expected_group_id is not None:
+        # The edition may have been regrouped while Desk was open or while
+        # checking HE. Serialize the final decision with the actual enqueue.
+        lock_catalog_write(session)
+        gid = payload.expected_group_id
+        valid = session.scalar(
+            select(WorkSource.id)
+            .join(WorkGroupMember, WorkGroupMember.work_id == WorkSource.work_id)
+            .where(
+                WorkGroupMember.group_id == gid,
+                WorkSource.work_id == work_id,
+                WorkSource.provider == payload.provider,
+                WorkSource.external_id == payload.expected_external_id,
+            )
+        )
+        if (
+            payload.provider in ("nhentai", "wnacg")
+            and payload.chapter_id != payload.expected_external_id
+        ):
+            raise HTTPException(status_code=409, detail="章节与来源不符，请重新选择")
+        if not valid or source.external_id != payload.expected_external_id:
+            raise HTTPException(status_code=409, detail="来源或作品组已变更，请同步后重选")
+        current = download_states(session, get_settings(), [gid]).get(gid)
+        if current and current["status"] in ("pending", "running", "succeeded"):
+            same = (work_id, payload.provider, payload.chapter_id) == (
+                current["work_id"],
+                current["provider"],
+                current["chapter_id"],
+            )
+            if current["status"] == "succeeded":
+                if not payload.confirm_library_risk:
+                    raise HTTPException(status_code=409, detail="已有下载文件，请确认后再下载")
+            elif not same:
+                raise HTTPException(status_code=409, detail="另一版本正在下载，请刷新任务状态")
     job = JobRepository(session).enqueue_download(work_id, payload.provider, payload.chapter_id)
     session.commit()
     return JobRead.model_validate(job)

@@ -120,6 +120,7 @@ export const api = {
     }),
   jobs: () => request<Job[]>('/jobs?limit=10&include_internal=false'),
   failedDownloads: () => request<{ items: FailedDownload[], has_more: boolean }>('/jobs/failed-downloads?limit=100'),
+  releaseCards: () => request<PlannedRelease[]>('/social/planned-releases?include_closed=true&limit=60'),
   plannedMatches: () => request<PlannedRelease[]>('/social/planned-releases?needs_match=true&limit=300'),
   linkPlannedMatch: (id: number, groupId: number) => request<PlannedRelease>(`/social/planned-releases/${id}`, {
     method: 'PATCH', body: JSON.stringify({ group_id: groupId }),

@@ -1,5 +1,6 @@
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
@@ -7,6 +8,7 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.db.models import (
     Author,
+    AuthorWork,
     CatalogEvent,
     DiscoveryRun,
     MergeSuggestion,
@@ -19,7 +21,8 @@ from app.db.models import (
     WorkSource,
 )
 from app.modules.catalog.discovery_repository import DiscoveryRepository
-from app.modules.catalog.group_repository import WorkGroupRepository
+from app.modules.catalog.title_identity import normalize_identity_text
+from app.modules.dashboard.discovery import classify
 from app.modules.dashboard.schemas import (
     CatalogEventRead,
     DashboardRead,
@@ -93,9 +96,30 @@ class DashboardRepository:
         offset: int = 0,
     ) -> list[CatalogEventRead]:
         statement = (
-            select(CatalogEvent, Author.name, WorkGroup.cover_url)
+            select(
+                CatalogEvent,
+                Author,
+                WorkGroup.title,
+                Work.cover_url,
+                WorkSource.source_url,
+                WorkSource.raw_metadata,
+                AuthorWork.author_id,
+                WorkGroupMember.group_id,
+            )
             .join(Author, Author.id == CatalogEvent.author_id)
             .outerjoin(WorkGroup, WorkGroup.id == CatalogEvent.group_id)
+            .outerjoin(Work, Work.id == CatalogEvent.work_id)
+            .outerjoin(WorkGroupMember, WorkGroupMember.work_id == Work.id)
+            .outerjoin(
+                AuthorWork,
+                (AuthorWork.work_id == Work.id) & (AuthorWork.author_id == CatalogEvent.author_id),
+            )
+            .outerjoin(
+                WorkSource,
+                (WorkSource.work_id == Work.id)
+                & (WorkSource.provider == CatalogEvent.provider)
+                & (WorkSource.external_id == CatalogEvent.external_id),
+            )
             .order_by(CatalogEvent.created_at.desc(), CatalogEvent.id.desc())
             .limit(limit)
             .offset(offset)
@@ -108,52 +132,49 @@ class DashboardRepository:
         if not rows:
             return []
 
-        group_ids = sorted(
-            {
-                event.group_id
-                for event, _, group_cover in rows
-                if event.group_id is not None and group_cover
-            }
-        )
-        works_by_group: dict[int, list[tuple[int, str | None]]] = defaultdict(list)
-        proxied_work_ids: set[int] = set()
-        if group_ids:
-            for start in range(0, len(group_ids), 500):
-                batch = group_ids[start : start + 500]
-                for gid, wid, work_cover in self.session.execute(
-                    select(WorkGroupMember.group_id, Work.id, Work.cover_url)
-                    .join(Work, Work.id == WorkGroupMember.work_id)
-                    .where(WorkGroupMember.group_id.in_(batch))
-                    .order_by(WorkGroupMember.group_id, WorkGroupMember.work_id)
-                ):
-                    works_by_group[gid].append((wid, work_cover))
-                for wid in self.session.scalars(
-                    select(WorkSource.work_id)
-                    .join(WorkGroupMember, WorkGroupMember.work_id == WorkSource.work_id)
-                    .where(
-                        WorkGroupMember.group_id.in_(batch),
-                        WorkSource.provider.in_(_PROXIED_PROVIDERS),
-                    )
-                    .distinct()
-                ):
-                    proxied_work_ids.add(wid)
+        # Include earlier pages and already-read events. Group membership may
+        # have changed since intake. Same-title groups are hints, never merges.
+        first = {}
+        names = {}
+        for aid, gid, title, eid in self.session.execute(
+            select(
+                CatalogEvent.author_id,
+                CatalogEvent.group_id,
+                WorkGroup.title,
+                func.min(CatalogEvent.id),
+            )
+            .join(WorkGroup, WorkGroup.id == CatalogEvent.group_id)
+            .where(CatalogEvent.author_id.in_({row[0].author_id for row in rows}))
+            .group_by(CatalogEvent.author_id, CatalogEvent.group_id, WorkGroup.title)
+            .order_by(func.min(CatalogEvent.id))
+        ):
+            first[aid, gid] = eid
+            names.setdefault((aid, normalize_identity_text(title)), (eid, gid))
 
         result: list[CatalogEventRead] = []
-        for event, author_name, group_cover in rows:
-            cover_url = (
-                WorkGroupRepository._resolve_group_cover(
-                    group_cover,
-                    works_by_group.get(event.group_id, []),
-                    proxied_work_ids,
-                )
-                if event.group_id is not None and group_cover
-                else None
+        for event, author, title, cover, url, meta, aid, gid in rows:
+            valid = url and gid and gid == event.group_id
+            earlier = first.get((event.author_id, gid), event.id) < event.id
+            prior, related = names.get(
+                (event.author_id, normalize_identity_text(title or "")), (event.id, None)
             )
+            duplicate = related if prior < event.id and related != gid else None
+            assessment, uploaded = classify(
+                event, author, meta or {}, valid and aid, earlier, duplicate
+            )
+            cover_url = None
+            if valid and cover and event.provider in _PROXIED_PROVIDERS:
+                version = sha256(cover.encode()).hexdigest()[:12]
+                cover_url = f"/api/works/{event.work_id}/cover?v={version}"
             result.append(
                 CatalogEventRead(
                     id=event.id,
                     author_id=event.author_id,
-                    author_name=author_name,
+                    author_name=author.name,
+                    assessment=assessment,
+                    uploaded_at=uploaded,
+                    related_group_id=duplicate,
+                    source_url=url if url and url.startswith("https://") else None,
                     group_id=event.group_id,
                     work_id=event.work_id,
                     provider=event.provider,
@@ -287,8 +308,7 @@ class DashboardRepository:
     ) -> list[TrendPoint]:
         today = now.astimezone(REPORT_TZ).date()
         dates = [
-            (today - timedelta(days=offset)).isoformat()
-            for offset in reversed(range(period_days))
+            (today - timedelta(days=offset)).isoformat() for offset in reversed(range(period_days))
         ]
         values = {date: {"works": 0, "editions": 0} for date in dates}
         for created_at, event_type in events:

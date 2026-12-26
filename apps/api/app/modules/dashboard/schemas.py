@@ -74,6 +74,10 @@ class DashboardRead(BaseModel):
 
 
 class CatalogEventRead(BaseModel):
+    assessment: str | None = None
+    source_url: str | None = None
+    uploaded_at: datetime | None = None
+    related_group_id: int | None = None
     id: int
     author_id: int
     author_name: str

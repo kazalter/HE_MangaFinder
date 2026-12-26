@@ -5,6 +5,7 @@ import { Workspace } from './Workspace'
 const mocks = vi.hoisted(() => ({
   discoveryInbox: vi.fn(),
   plannedMatches: vi.fn(),
+  releaseCards: vi.fn(),
   failedDownloads: vi.fn(),
   updateDiscoveryEvent: vi.fn(),
   updateSelectedDiscoveryEvents: vi.fn(),
@@ -59,6 +60,7 @@ beforeEach(() => {
   vi.resetAllMocks()
   mocks.discoveryInbox.mockResolvedValue([makeEvent(1), makeEvent(2)])
   mocks.plannedMatches.mockResolvedValue([])
+  mocks.releaseCards.mockResolvedValue([])
   mocks.failedDownloads.mockResolvedValue({ items: [], has_more: false })
   mocks.updateDiscoveryEvent.mockResolvedValue(undefined)
   mocks.catalogOperations.mockResolvedValue([])
@@ -71,6 +73,10 @@ afterEach(() => {
 
 describe('Workspace', () => {
   it('renders unified workspace, handles single discovery actions, and opens works', async () => {
+    mocks.releaseCards.mockResolvedValue([{ id: 14, author_id: 2, author_name: '作者乙',
+      title: '星空旅行', status: 'announced', updated_at: '2026-12-02T00:00:00Z',
+      cover_url: '/api/social/posts/1/media/0', cover_kind: '原帖首图',
+      assessment: '作者明确预告新刊', source_url: 'https://x.com/test/status/1' }])
     const onOpenWork = vi.fn()
     const onChanged = vi.fn().mockResolvedValue(undefined)
     render(
@@ -96,6 +102,10 @@ describe('Workspace', () => {
 
     expect(screen.getByRole('heading', { name: '工作台' })).toBeInTheDocument()
     expect(await screen.findByText('发现作品 1')).toBeInTheDocument()
+    expect(screen.getByText('星空旅行')).toBeInTheDocument()
+    fireEvent.error(screen.getByAltText('原帖首图'))
+    expect(screen.getByText('图片不可用')).toBeInTheDocument()
+    expect(screen.getByText('原帖 ↗')).toHaveAttribute('href', 'https://x.com/test/status/1')
 
     fireEvent.click(screen.getByRole('button', { name: '打开《发现作品 1》' }))
     expect(onOpenWork).toHaveBeenCalledWith(5)

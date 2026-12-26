@@ -115,6 +115,7 @@ def add_activity(
         raw_metadata={},
         content_hash=post_id,
         posted_at=posted_at,
+        ingested_at=posted_at,
     )
     session.add(post)
     session.flush()
@@ -541,3 +542,76 @@ def test_daily_digest_fallback_formats_chinese_category_and_keeps_short_excerpt(
     assert "https://t.co/abc123" not in lines[0]
     assert lines[0].endswith("…")
     assert len(lines[0]) <= 85
+
+
+async def test_late_notice_and_repeated_non_news(session: Session) -> None:
+    now = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    start = now - timedelta(days=1)
+    session.add(
+        DailyDigestDelivery(
+            local_date="2026-12-19",
+            timezone="Asia/Shanghai",
+            period_start=start - timedelta(days=1),
+            period_end=start,
+            author_ids=[],
+            content_hash="unused",
+            payload={},
+            status="skipped",
+        )
+    )
+    add_activity(
+        session,
+        "甲",
+        "speaker",
+        "310",
+        "【お知らせ】C109を辞退します",
+        start - timedelta(minutes=10),
+    )
+    post = session.scalar(select(SocialPost).where(SocialPost.platform_post_id == "310"))
+    post.ingested_at = start + timedelta(hours=1)
+    add_activity(
+        session, "乙", "other", "311", "新刊通販ポストはっときます", start + timedelta(hours=2)
+    )
+    add_activity(
+        session, "丙", "artist", "312", "新作抱き枕の予約開始です", start + timedelta(hours=3)
+    )
+    service = DailyDigestService(session, Settings(social_agent_enabled=False))
+    result = await service.build(now=now)
+    message = session.get(DailyDigestDelivery, result["delivery_id"]).payload["text"]
+    assert "C109" in message and post.url in message and "退出参展" in message
+    assert "乙" not in message and "丙" not in message and "《お知らせ》" not in message
+
+
+async def test_repeat_preorder_is_quiet_but_sale_is_news(session: Session) -> None:
+    now = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    add_activity(
+        session, "甲", "speaker", "410", "新刊「星空旅行」予約開始", now - timedelta(hours=1)
+    )
+    service = DailyDigestService(session, Settings(social_agent_enabled=False))
+    result = await service.build(now=now)
+    first = session.get(DailyDigestDelivery, result["delivery_id"])
+    first.status = "delivered"
+    post = session.scalar(select(SocialPost))
+    account = session.get(SocialAccount, post.account_id)
+    for i, text in enumerate(
+        ["新刊「星空旅行」予約開始です！", "新刊「星空旅行」配信が開始しました"]
+    ):
+        day = now + timedelta(days=i + 1)
+        created = day - timedelta(hours=1)
+        new = SocialPost(
+            account_id=account.id,
+            platform_post_id=str(i),
+            text=text,
+            url=f"https://x.com/speaker/status/{i}",
+            post_type="original",
+            content_hash=str(i),
+            posted_at=created,
+            ingested_at=created,
+        )
+        session.add(new)
+        session.flush()
+        ActivityService(session).ingest(account, new)
+        result = await service.build(now=day)
+        assert result["delivery_status"] == ("skipped" if i == 0 else "pending")
+    message = session.get(DailyDigestDelivery, result["delivery_id"]).payload["text"]
+    assert "发售" in message and "预约" not in message

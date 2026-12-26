@@ -1,3 +1,4 @@
+import { DiscoveryCover } from './DiscoveryCover'
 import { Article, ArrowsClockwise, MagnifyingGlass, NewspaperClipping, UserCircle } from '@phosphor-icons/react'
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../lib/api'
@@ -126,7 +127,7 @@ export const SocialRadar = memo(function SocialRadar({
   }, [focusSignalId, radarSignals.length])
 
   const visibleSignals = useMemo(() => radarSignals.filter((signal) => (
-    signal.author_id === author.id && (filter === 'all' || signal.status === filter || signal.kind === filter)
+    signal.author_id === author.id && (filter === 'all' || signal.status === filter || (filter === 'new_release' ? signal.new_announcement : signal.kind === filter))
   )), [author.id, filter, radarSignals])
 
   const evidencePostById = useMemo(() => {
@@ -280,13 +281,15 @@ export const SocialRadar = memo(function SocialRadar({
         <section className="signal-list">
           {visibleSignals.map((signal) => {
             const post = signal.posts.at(-1)
-            const image = post?.media.find((item) => item.type === 'image' && item.url)?.url
+            const image = signal.planned_release_id ? signal.cover_url : post?.media.find((item) => item.type === 'image' && item.url)?.url
             return (
               <article className={`${signal.is_read ? '' : 'unread'} ${focusSignalId === signal.id ? 'focused' : ''}`} id={`signal-${signal.id}`} key={signal.id}>
-                <div className="signal-media">{image ? <img src={image} alt="帖子媒体" loading="lazy" decoding="async" /> : <NewspaperClipping size={36} weight="thin" />}</div>
+                <div className="signal-media">{image ? <DiscoveryCover url={image} label={signal.cover_kind || '帖子媒体'} /> : <NewspaperClipping size={36} weight="thin" />}</div>
                 <div className="signal-copy">
                   <div className="signal-meta"><span className={`signal-kind kind-${signal.kind}`}>{kindLabels[signal.kind] ?? signal.kind}</span><b>{signal.author_name}</b><time>{new Date(post?.posted_at ?? signal.created_at).toLocaleString()}</time></div>
                   <h3>{signal.title ?? '标题尚未确认'}</h3>
+                  {signal.assessment && <p>{signal.assessment} · {signal.cover_kind || '暂无可信封面'} {signal.source_url && <a href={signal.source_url} target="_blank" rel="noreferrer">核对来源 ↗</a>}</p>}
+                  {signal.sale_url && signal.sale_posted_at && <a href={signal.sale_url} target="_blank" rel="noreferrer">作者发售公告 · {new Date(signal.sale_posted_at).toLocaleDateString()} ↗</a>}
                   <p className="signal-post-text">{post?.text || post?.ocr_text || '帖子没有可读取的文字'}</p>
                   {post && availabilityLabel(post) && <small className="post-availability">{availabilityLabel(post)}</small>}
                   <div className="signal-facts"><span>置信度 {Math.round(signal.confidence * 100)}%</span>{signal.event_code && <span>{signal.event_code}</span>}{signal.booth && <span>摊位 {signal.booth}</span>}<span>状态 {signal.status}</span></div>

@@ -39,6 +39,8 @@ class DownloadCreate(BaseModel):
     provider: str
     chapter_id: str = Field(min_length=1, max_length=300)
     confirm_library_risk: bool = False
+    expected_group_id: int | None = Field(default=None, gt=0)
+    expected_external_id: str | None = None
 
 
 class WorkGroupAuthorRead(BaseModel):
