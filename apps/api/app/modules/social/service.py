@@ -438,6 +438,8 @@ class SocialSyncService:
         )
         key = cluster_key(account.author_id, key_assessment, post)
         signal = self.repository.signal_for_post(post.id)
+        if signal and signal.reviewed_by == "dot":
+            return signal
         is_new = signal is None
         if signal is None:
             signal = ReleaseSignal(

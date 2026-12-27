@@ -212,4 +212,6 @@ def release_cards(session: Session, items: list[PlannedRelease]) -> dict[int, di
             and plan.status == "announced"
             and not plan.suggested_group_id
         )
+    from app.modules.social.dot_review import apply_cards
+    apply_cards(session, plans, cards)
     return cards

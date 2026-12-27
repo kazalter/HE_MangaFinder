@@ -85,7 +85,7 @@ class PlannedReleaseService:
                         names[key].add(gid)
             self._catalog_names[planned.author_id] = names
         ids = self._catalog_names[planned.author_id].get(planned.normalized_title, set())
-        if signal.status not in {"pending", "confirmed"} or signal.reviewed_by == "human":
+        if signal.status not in {"pending", "confirmed"} or signal.reviewed_by in {"human", "dot"}:
             return
         if len(ids) == 1:
             self.link(planned, next(iter(ids)))
@@ -136,7 +136,7 @@ class PlannedReleaseService:
         post: SocialPost,
         has_new_work: bool | None,
     ) -> None:
-        if signal.reviewed_by == "human" or signal.status in {"rejected", "linked"}:
+        if signal.reviewed_by in {"human", "dot"} or signal.status in {"rejected", "linked"}:
             return
         rows = list(self.session.execute(
             select(PlannedRelease, ReleaseSignal, SocialPost)
@@ -306,13 +306,13 @@ def backfill_planned_releases(session: Session) -> int:
     # Establish identities first, so a sample can precede the announcement in storage.
     for signal, post in rows:
         pinned = old_plans.get(signal.planned_release_id)
-        protected = signal.reviewed_by == "human" or signal.linked_group_id is not None
+        protected = signal.reviewed_by in {"human", "dot"} or signal.linked_group_id is not None
         starts = (
             signal.status in {"pending", "confirmed", "supporting", "released"}
             and establishes_work(signal, post, verdicts.get(post.id), service.thread_text(post))
         )
         planned = pinned if protected else None
-        if starts and planned is None:
+        if starts and planned is None and not protected:
             planned = service.absorb_signal(signal)
         if planned is not None:
             anchors[signal.author_id].append((planned, signal, post))
@@ -320,7 +320,7 @@ def backfill_planned_releases(session: Session) -> int:
 
     attached = {signal.id for signals in by_plan.values() for signal, _ in signals}
     for signal, post in rows:
-        if signal.id in attached or signal.reviewed_by == "human" or signal.linked_group_id:
+        if signal.id in attached or signal.reviewed_by in {"human", "dot"} or signal.linked_group_id:
             continue
         planned = service._match(signal, post, anchors[signal.author_id])
         expected = planned.id if planned else None
@@ -341,7 +341,7 @@ def backfill_planned_releases(session: Session) -> int:
             signal for signal, is_anchor in signals
             if is_anchor and (
                 signal.status in _REVIEWED_STATES
-                or signal.reviewed_by == "human"
+                or signal.reviewed_by in {"human", "dot"}
             )
         ]
         leader = min(leaders, key=lambda item: (
@@ -351,7 +351,7 @@ def backfill_planned_releases(session: Session) -> int:
             item.id,
         ), default=None)
         for signal, _ in signals:
-            if signal is leader or signal.reviewed_by == "human" or signal.status == "rejected":
+            if signal is leader or signal.reviewed_by in {"human", "dot"} or signal.status == "rejected":
                 continue
             if signal.status != "supporting":
                 signal.status = "supporting"
@@ -360,7 +360,8 @@ def backfill_planned_releases(session: Session) -> int:
             if plan.status == "archived":
                 plan.status = "announced"
                 effects += 1
-            service.acknowledge_existing_work(plan, leader)
+            if leader.reviewed_by != "dot":
+                service.acknowledge_existing_work(plan, leader)
             if plan.linked_group_id:
                 for signal, _ in signals:
                     signal.linked_group_id = plan.linked_group_id
